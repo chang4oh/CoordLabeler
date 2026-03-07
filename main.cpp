@@ -132,6 +132,9 @@ static bool is_image_ext(const fs::path& p) {
     return e==".jpg"||e==".jpeg"||e==".png"||e==".bmp"||e==".tga"||e==".gif";
 }
 
+// Forward declaration — defined after export helpers below
+static void load_points_from_csv(App& app, ImageEntry& entry);
+
 static void add_image(App& app, const std::string& path_str) {
     fs::path p(path_str);
     if (!is_image_ext(p)) return;
@@ -143,6 +146,9 @@ static void add_image(App& app, const std::string& path_str) {
     entry.path = p;
     entry.tex  = load_texture(app.renderer, path_str.c_str(), &entry.w, &entry.h);
     if (!entry.tex) { SDL_Log("Failed to load: %s", path_str.c_str()); return; }
+
+    // Restore any previously saved points from the CSV before adding to list
+    load_points_from_csv(app, entry);
 
     bool first = app.images.empty();
     app.images.push_back(std::move(entry));
@@ -187,50 +193,61 @@ static void fit_image(App& app) {
     app.pan_y = (app.canvas_size.y - img.h * app.zoom) * 0.5f;
 }
 
-// ── Export ────────────────────────────────────────────────────────────────────
+// ── CSV helpers ───────────────────────────────────────────────────────────────
 
-static void export_json(const App& app) {
-    std::string path = std::string(app.export_stem) + ".json";
-    std::ofstream f(path);
-    if (!f) { SDL_Log("Cannot write %s", path.c_str()); return; }
-
-    f << "{\n  \"classes\": [";
-    for (int i = 0; i < (int)app.classes.size(); ++i) {
-        if (i) f << ", ";
-        f << '"' << app.classes[i] << '"';
-    }
-    f << "],\n  \"images\": [\n";
-
-    for (int i = 0; i < (int)app.images.size(); ++i) {
-        const auto& img = app.images[i];
-        f << "    {\n"
-          << "      \"file\": \""   << img.path.filename().string() << "\",\n"
-          << "      \"width\": "    << img.w << ",\n"
-          << "      \"height\": "   << img.h << ",\n"
-          << "      \"points\": [\n";
-        for (int j = 0; j < (int)img.pts.size(); ++j) {
-            const auto& pt = img.pts[j];
-            std::string cls = pt.class_id < (int)app.classes.size()
-                ? app.classes[pt.class_id] : "unknown";
-            f << "        {\"x\": " << pt.x << ", \"y\": " << pt.y
-              << ", \"class\": \"" << cls << "\"}";
-            if (j + 1 < (int)img.pts.size()) f << ',';
-            f << '\n';
-        }
-        f << "      ]\n    }";
-        if (i + 1 < (int)app.images.size()) f << ',';
-        f << '\n';
-    }
-    f << "  ]\n}\n";
-    SDL_Log("Exported JSON → %s", path.c_str());
+// Split a single CSV line into fields (handles no quoting — our format is simple)
+static std::vector<std::string> csv_split(const std::string& line) {
+    std::vector<std::string> fields;
+    std::istringstream ss(line);
+    std::string f;
+    while (std::getline(ss, f, ','))
+        fields.push_back(f);
+    return fields;
 }
 
+// ── Export ────────────────────────────────────────────────────────────────────
+
+// Upsert-append: keep all rows from existing CSV whose filename is NOT among
+// the currently-loaded images, then write fresh rows for every loaded image.
+// This means re-exporting updates in place and preserves unrelated rows.
 static void export_csv(const App& app) {
     std::string path = std::string(app.export_stem) + ".csv";
-    std::ofstream f(path);
+
+    // Build a set of filenames we own so we can filter stale rows
+    std::vector<std::string> owned;
+    for (const auto& img : app.images)
+        owned.push_back(img.path.filename().string());
+
+    // Read existing rows that belong to OTHER images
+    std::vector<std::string> kept_rows;
+    {
+        std::ifstream in(path);
+        if (in) {
+            std::string line;
+            std::getline(in, line); // skip header
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                auto fields = csv_split(line);
+                if (fields.empty()) continue;
+                const std::string& row_file = fields[0];
+                bool ours = false;
+                for (const auto& o : owned)
+                    if (o == row_file) { ours = true; break; }
+                if (!ours)
+                    kept_rows.push_back(line);
+            }
+        }
+    }
+
+    // Write header + kept rows + fresh rows for all loaded images
+    std::ofstream f(path, std::ios::trunc);
     if (!f) { SDL_Log("Cannot write %s", path.c_str()); return; }
 
     f << "file,width,height,x,y,class\n";
+
+    for (const auto& row : kept_rows)
+        f << row << '\n';
+
     for (const auto& img : app.images) {
         for (const auto& pt : img.pts) {
             std::string cls = pt.class_id < (int)app.classes.size()
@@ -241,7 +258,51 @@ static void export_csv(const App& app) {
               << cls   << '\n';
         }
     }
-    SDL_Log("Exported CSV → %s", path.c_str());
+
+    SDL_Log("Exported CSV → %s  (%d existing rows kept, %d loaded images written)",
+            path.c_str(), (int)kept_rows.size(), (int)app.images.size());
+}
+
+// ── CSV import: load points for one image from the CSV (if it exists) ─────────
+
+static void load_points_from_csv(App& app, ImageEntry& entry) {
+    std::string csv_path = std::string(app.export_stem) + ".csv";
+    std::ifstream in(csv_path);
+    if (!in) return;  // no CSV yet — silently skip
+
+    std::string target = entry.path.filename().string();
+    std::string line;
+    std::getline(in, line); // skip header
+
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        auto fields = csv_split(line);
+        // expected: file, width, height, x, y, class  (6 fields)
+        if (fields.size() < 6) continue;
+        if (fields[0] != target) continue;
+
+        float x = 0, y = 0;
+        try { x = std::stof(fields[3]); y = std::stof(fields[4]); }
+        catch (...) { continue; }
+
+        const std::string& cls_name = fields[5];
+
+        // Find or register the class
+        int cls_id = 0;
+        bool found = false;
+        for (int i = 0; i < (int)app.classes.size(); ++i) {
+            if (app.classes[i] == cls_name) { cls_id = i; found = true; break; }
+        }
+        if (!found) {
+            cls_id = (int)app.classes.size();
+            app.classes.push_back(cls_name);
+        }
+
+        entry.pts.push_back({ x, y, cls_id });
+    }
+
+    if (!entry.pts.empty())
+        SDL_Log("Loaded %d point(s) from CSV for %s", (int)entry.pts.size(), target.c_str());
 }
 
 // ── Panel: Image List ─────────────────────────────────────────────────────────
@@ -464,14 +525,9 @@ static void draw_panel_annotations(App& app) {
     ImGui::Spacing();
     ImGui::SetNextItemWidth(-1);
     ImGui::InputText("##stem", app.export_stem, sizeof(app.export_stem));
-
-    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(40, 100, 60, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(55, 130, 80, 255));
-    if (ImGui::Button("Export JSON", ImVec2(bw, 0))) export_json(app);
-    ImGui::PopStyleColor(2);
-
-    ImGui::SameLine();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Output filename stem (without .csv).\n"
+                          "Points are also loaded from this file on image open.");
 
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(60, 80, 140, 255));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(80, 110, 180, 255));
