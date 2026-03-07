@@ -29,7 +29,7 @@ static constexpr float MIN_ZOOM        = 0.05f;
 static constexpr float MAX_ZOOM        = 24.0f;
 static constexpr float HOVER_RADIUS_PX = 10.0f;  // screen pixels for pick/hover
 
-static const ImU32 CLASS_COLORS[] = {
+static const ImU32 DEFAULT_CLASS_COLORS[] = {
     IM_COL32(255,  80,  80, 255),  // red
     IM_COL32( 80, 210,  80, 255),  // green
     IM_COL32( 80, 150, 255, 255),  // blue
@@ -41,9 +41,12 @@ static const ImU32 CLASS_COLORS[] = {
 };
 static constexpr int NUM_CLASS_COLORS = 8;
 
-inline ImU32 class_color(int id) { return CLASS_COLORS[id % NUM_CLASS_COLORS]; }
-
 // ── Data Structures ───────────────────────────────────────────────────────────
+
+struct LabelClass {
+    std::string name;
+    ImU32       color = IM_COL32(255, 80, 80, 255);
+};
 
 struct AnnotPoint {
     float x = 0, y = 0;   // image-space pixel coordinates (origin = top-left)
@@ -69,9 +72,9 @@ struct App {
     bool pending_fit = false; // fit image into canvas on next valid frame
 
     // Label classes
-    std::vector<std::string> classes    = { "point" };
-    int                      active_cls = 0;
-    char                     cls_buf[64] = {};
+    std::vector<LabelClass> classes    = { {"point", DEFAULT_CLASS_COLORS[0]} };
+    int                     active_cls = 0;
+    char                    cls_buf[64] = {};
 
     // Canvas viewport (updated every frame in draw_canvas)
     ImVec2 canvas_pos  = {};
@@ -95,20 +98,28 @@ struct App {
     float  img_cursor_y = 0;
     bool   cursor_in_canvas = false;
 
-    // File dialog — callback fills pending_files from a possible worker thread
+    // File dialog — only one open at a time
     std::mutex               dialog_mtx;
     std::vector<std::string> pending_files;
+    bool                     dialog_open = false;  // guard against multiple dialogs
 
     // Export
     char export_stem[256] = "annotations";
 };
 
+// Returns the user-assigned color for a class id (safe against empty/out-of-range)
+inline ImU32 class_color(const App& app, int id) {
+    if (app.classes.empty()) return DEFAULT_CLASS_COLORS[0];
+    return app.classes[(size_t)id % app.classes.size()].color;
+}
+
 // ── File Dialog Callback ──────────────────────────────────────────────────────
 
 static void SDLCALL on_file_dialog(void* userdata, const char* const* list, int /*filter*/) {
-    if (!list) return;
     App* app = static_cast<App*>(userdata);
     std::lock_guard<std::mutex> lk(app->dialog_mtx);
+    app->dialog_open = false;  // dialog is now closed regardless of outcome
+    if (!list) return;
     for (int i = 0; list[i] != nullptr; ++i)
         app->pending_files.emplace_back(list[i]);
 }
@@ -251,7 +262,7 @@ static void export_csv(const App& app) {
     for (const auto& img : app.images) {
         for (const auto& pt : img.pts) {
             std::string cls = pt.class_id < (int)app.classes.size()
-                ? app.classes[pt.class_id] : "unknown";
+                ? app.classes[pt.class_id].name : "unknown";
             f << img.path.filename().string() << ','
               << img.w << ',' << img.h << ','
               << pt.x  << ',' << pt.y << ','
@@ -291,11 +302,12 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
         int cls_id = 0;
         bool found = false;
         for (int i = 0; i < (int)app.classes.size(); ++i) {
-            if (app.classes[i] == cls_name) { cls_id = i; found = true; break; }
+            if (app.classes[i].name == cls_name) { cls_id = i; found = true; break; }
         }
         if (!found) {
             cls_id = (int)app.classes.size();
-            app.classes.push_back(cls_name);
+            ImU32 col = DEFAULT_CLASS_COLORS[cls_id % NUM_CLASS_COLORS];
+            app.classes.push_back({cls_name, col});
         }
 
         entry.pts.push_back({ x, y, cls_id });
@@ -310,13 +322,21 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
 static void draw_panel_images(App& app) {
     ImGui::Begin("Images");
 
+    // Disable button while a dialog is already open (prevents multiple Zenity instances)
+    if (app.dialog_open) ImGui::BeginDisabled();
     if (ImGui::Button("Open Files...", ImVec2(-1, 0))) {
         SDL_DialogFileFilter filters[] = {
             { "Images", "jpg;jpeg;png;bmp;tga;gif" },
             { "All Files", "*" }
         };
+        app.dialog_open = true;
         SDL_ShowOpenFileDialog(on_file_dialog, &app, app.window,
                                filters, 2, nullptr, true);
+    }
+    if (app.dialog_open) {
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("File dialog is already open");
     }
 
     ImGui::Separator();
@@ -395,11 +415,12 @@ static void draw_panel_annotations(App& app) {
 
     // Per-frame layout constants — compute once so every row is identical
     const ImGuiStyle& sty  = ImGui::GetStyle();
-    const float dot_w      = 14.0f + sty.ItemSpacing.x;       // color dot + gap
-    const float del_w      = 18.0f + sty.ItemSpacing.x;       // × button + gap
+    // color-edit widget is 14px wide (matches the old dot); then spacing; then name; then optional ×
+    const float color_w    = 14.0f + sty.ItemSpacing.x;
+    const float del_w      = 18.0f + sty.ItemSpacing.x;
     const bool  show_del   = app.classes.size() > 1;
     const float sel_w      = ImGui::GetContentRegionAvail().x
-                             - dot_w
+                             - color_w
                              - (show_del ? del_w : 0.0f);
 
     // Persistent inline-rename state (UI-only, static is fine here)
@@ -410,9 +431,18 @@ static void draw_panel_annotations(App& app) {
     for (int i = 0; i < (int)app.classes.size(); ++i) {
         ImGui::PushID(i);
 
-        // Color dot
-        ImVec4 cv = ImGui::ColorConvertU32ToFloat4(class_color(i));
-        ImGui::ColorButton("##dot", cv, ImGuiColorEditFlags_NoTooltip, ImVec2(14, 14));
+        // ── Color picker square ───────────────────────────────────────────
+        // ColorEdit4 with NoInputs shows only the colored square; clicking it
+        // opens ImGui's built-in color picker popup — exactly what we want.
+        ImVec4 cv = ImGui::ColorConvertU32ToFloat4(app.classes[i].color);
+        ImGui::SetNextItemWidth(14.0f);
+        if (ImGui::ColorEdit4("##cls_color", &cv.x,
+                ImGuiColorEditFlags_NoInputs  |
+                ImGuiColorEditFlags_NoLabel   |
+                ImGuiColorEditFlags_NoAlpha   |
+                ImGuiColorEditFlags_NoBorder)) {
+            app.classes[i].color = ImGui::ColorConvertFloat4ToU32(cv);
+        }
         ImGui::SameLine();
 
         if (editing_cls == i) {
@@ -421,23 +451,19 @@ static void draw_panel_annotations(App& app) {
             ImGui::SetNextItemWidth(sel_w);
             bool confirmed = ImGui::InputText("##rename", edit_buf, sizeof(edit_buf),
                 ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
-            // Commit on Enter; cancel on Escape or losing focus
             if (confirmed) {
                 std::string trimmed(edit_buf);
-                // Strip leading/trailing spaces
                 size_t s = trimmed.find_first_not_of(' ');
                 size_t e2 = trimmed.find_last_not_of(' ');
                 trimmed = (s == std::string::npos) ? "" : trimmed.substr(s, e2 - s + 1);
                 if (!trimmed.empty()) {
-                    // Reject duplicates
                     bool dup = false;
                     for (int j = 0; j < (int)app.classes.size(); ++j)
-                        if (j != i && app.classes[j] == trimmed) { dup = true; break; }
-                    if (!dup) app.classes[i] = trimmed;
+                        if (j != i && app.classes[j].name == trimmed) { dup = true; break; }
+                    if (!dup) app.classes[i].name = trimmed;
                 }
                 editing_cls = -1;
             } else if (ImGui::IsItemDeactivated()) {
-                // Lost focus without Enter — discard
                 editing_cls = -1;
             }
         } else {
@@ -445,7 +471,7 @@ static void draw_panel_annotations(App& app) {
             bool active = (i == app.active_cls);
             if (active) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 220, 80, 255));
 
-            if (ImGui::Selectable(app.classes[i].c_str(), active,
+            if (ImGui::Selectable(app.classes[i].name.c_str(), active,
                                   ImGuiSelectableFlags_None, ImVec2(sel_w, 0)))
                 app.active_cls = i;
 
@@ -454,16 +480,15 @@ static void draw_panel_annotations(App& app) {
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Double-click to rename");
 
-            // Double-click → enter rename mode
             if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 editing_cls = i;
-                strncpy(edit_buf, app.classes[i].c_str(), sizeof(edit_buf) - 1);
+                strncpy(edit_buf, app.classes[i].name.c_str(), sizeof(edit_buf) - 1);
                 edit_buf[sizeof(edit_buf) - 1] = '\0';
                 focus_edit = true;
             }
         }
 
-        // Delete button — only when there are 2+ classes
+        // ── Delete button — only when there are 2+ classes ────────────────
         if (show_del) {
             ImGui::SameLine();
             ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 35, 35, 220));
@@ -471,10 +496,9 @@ static void draw_panel_annotations(App& app) {
             ImGui::PushStyleColor(ImGuiCol_Text,          IM_COL32(255, 160, 160, 255));
             if (ImGui::SmallButton("×")) {
                 if (editing_cls == i) editing_cls = -1;
-                // Remap all point class IDs
                 for (auto& img : app.images)
                     for (auto& pt : img.pts) {
-                        if (pt.class_id == i)    pt.class_id = 0;
+                        if (pt.class_id == i)     pt.class_id = 0;
                         else if (pt.class_id > i) pt.class_id--;
                     }
                 app.classes.erase(app.classes.begin() + i);
@@ -492,7 +516,6 @@ static void draw_panel_annotations(App& app) {
     // ── Add class row ─────────────────────────────────────────────────────────
     ImGui::Spacing();
 
-    // Refocus input after successful add
     static bool focus_add = false;
     if (focus_add) { ImGui::SetKeyboardFocusHere(); focus_add = false; }
 
@@ -502,21 +525,21 @@ static void draw_panel_annotations(App& app) {
     ImGui::SameLine();
     bool do_add = ImGui::Button("Add", ImVec2(-1, 0)) || enter;
     if (do_add && app.cls_buf[0] != '\0') {
-        // Reject duplicates silently (trim first)
         std::string name(app.cls_buf);
         size_t s = name.find_first_not_of(' ');
         size_t e2 = name.find_last_not_of(' ');
         name = (s == std::string::npos) ? "" : name.substr(s, e2 - s + 1);
         if (!name.empty()) {
             bool dup = false;
-            for (const auto& c : app.classes) if (c == name) { dup = true; break; }
+            for (const auto& c : app.classes) if (c.name == name) { dup = true; break; }
             if (!dup) {
-                app.classes.emplace_back(name);
-                app.active_cls = (int)app.classes.size() - 1; // auto-select new class
+                ImU32 col = DEFAULT_CLASS_COLORS[app.classes.size() % NUM_CLASS_COLORS];
+                app.classes.push_back({name, col});
+                app.active_cls = (int)app.classes.size() - 1;
             }
         }
         app.cls_buf[0] = '\0';
-        focus_add = true;  // return focus to input for rapid entry
+        focus_add = true;
     }
 
     // ── Points for current image ──────────────────────────────────────────────
@@ -556,7 +579,7 @@ static void draw_panel_annotations(App& app) {
         auto& pt = img.pts[i];
         ImGui::PushID(i);
 
-        ImVec4 cv = ImGui::ColorConvertU32ToFloat4(class_color(pt.class_id));
+        ImVec4 cv = ImGui::ColorConvertU32ToFloat4(class_color(app, pt.class_id));
         ImGui::ColorButton("##c", cv, ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12));
         ImGui::SameLine();
 
@@ -564,7 +587,7 @@ static void draw_panel_annotations(App& app) {
         snprintf(label, sizeof(label), "#%-3d  %7.1f, %-7.1f  %s",
                  i + 1, pt.x, pt.y,
                  pt.class_id < (int)app.classes.size()
-                     ? app.classes[pt.class_id].c_str() : "?");
+                     ? app.classes[pt.class_id].name.c_str() : "?");
 
         bool sel = (i == app.selected_pt);
         if (ImGui::Selectable(label, sel))
@@ -575,9 +598,9 @@ static void draw_panel_annotations(App& app) {
             ImGui::TextDisabled("Point #%d", i + 1);
             ImGui::Separator();
             for (int c = 0; c < (int)app.classes.size(); ++c) {
-                ImVec4 cc = ImGui::ColorConvertU32ToFloat4(class_color(c));
+                ImVec4 cc = ImGui::ColorConvertU32ToFloat4(class_color(app, c));
                 ImGui::PushStyleColor(ImGuiCol_Text, cc);
-                if (ImGui::MenuItem(app.classes[c].c_str(), nullptr, pt.class_id == c))
+                if (ImGui::MenuItem(app.classes[c].name.c_str(), nullptr, pt.class_id == c))
                     pt.class_id = c;
                 ImGui::PopStyleColor();
             }
@@ -669,7 +692,7 @@ static void draw_canvas(App& app) {
         for (int i = 0; i < (int)img.pts.size(); ++i) {
             const auto& pt   = img.pts[i];
             ImVec2      sp   = img_to_screen(app, pt.x, pt.y);
-            ImU32       col  = class_color(pt.class_id);
+            ImU32       col  = class_color(app, pt.class_id);
             bool        sel  = (i == app.selected_pt);
             bool        hov  = (i == app.hovered_pt);
             float       rad  = sel ? 7.0f : 5.0f;
@@ -706,7 +729,7 @@ static void draw_canvas(App& app) {
         // ── Crosshair cursor + preview dot ────────────────────────────────
         if (app.cursor_in_canvas && app.hovered_pt < 0) {
             ImVec2 mp  = ImGui::GetMousePos();
-            ImU32  col = class_color(app.active_cls);
+            ImU32  col = class_color(app, app.active_cls);
             // Full-width / full-height lines (thin, subtle)
             dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
                         IM_COL32(255,255,255,30), 1.0f);
@@ -874,7 +897,7 @@ static void draw_statusbar(const App& app) {
     if (app.cur >= 0 && !app.images.empty()) {
         const auto& img = app.images[app.cur];
         const char* cls = app.active_cls < (int)app.classes.size()
-            ? app.classes[app.active_cls].c_str() : "?";
+            ? app.classes[app.active_cls].name.c_str() : "?";
         ImGui::Text(
             "Image %d / %d  ·  %s  ·  %d × %d  ·  Points: %d  ·  "
             "Zoom: %.0f%%  ·  Cursor: (%.1f, %.1f)  ·  Class: %s",
@@ -913,6 +936,7 @@ int main(int argc, char* argv[]) {
         SDL_Log("SDL_CreateWindow: %s", SDL_GetError());
         return 1;
     }
+
 
     app.renderer = SDL_CreateRenderer(app.window, nullptr);
     if (!app.renderer) {
