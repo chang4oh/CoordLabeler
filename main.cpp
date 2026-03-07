@@ -393,54 +393,130 @@ static void draw_panel_annotations(App& app) {
     // ── Classes ──────────────────────────────────────────────────────────────
     ImGui::SeparatorText("Label Classes");
 
+    // Per-frame layout constants — compute once so every row is identical
+    const ImGuiStyle& sty  = ImGui::GetStyle();
+    const float dot_w      = 14.0f + sty.ItemSpacing.x;       // color dot + gap
+    const float del_w      = 18.0f + sty.ItemSpacing.x;       // × button + gap
+    const bool  show_del   = app.classes.size() > 1;
+    const float sel_w      = ImGui::GetContentRegionAvail().x
+                             - dot_w
+                             - (show_del ? del_w : 0.0f);
+
+    // Persistent inline-rename state (UI-only, static is fine here)
+    static int  editing_cls  = -1;
+    static char edit_buf[64] = {};
+    static bool focus_edit   = false;
+
     for (int i = 0; i < (int)app.classes.size(); ++i) {
         ImGui::PushID(i);
 
+        // Color dot
         ImVec4 cv = ImGui::ColorConvertU32ToFloat4(class_color(i));
         ImGui::ColorButton("##dot", cv, ImGuiColorEditFlags_NoTooltip, ImVec2(14, 14));
         ImGui::SameLine();
 
-        bool active = (i == app.active_cls);
-        if (active) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 220, 80, 255));
+        if (editing_cls == i) {
+            // ── Inline rename field ───────────────────────────────────────
+            if (focus_edit) { ImGui::SetKeyboardFocusHere(); focus_edit = false; }
+            ImGui::SetNextItemWidth(sel_w);
+            bool confirmed = ImGui::InputText("##rename", edit_buf, sizeof(edit_buf),
+                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+            // Commit on Enter; cancel on Escape or losing focus
+            if (confirmed) {
+                std::string trimmed(edit_buf);
+                // Strip leading/trailing spaces
+                size_t s = trimmed.find_first_not_of(' ');
+                size_t e2 = trimmed.find_last_not_of(' ');
+                trimmed = (s == std::string::npos) ? "" : trimmed.substr(s, e2 - s + 1);
+                if (!trimmed.empty()) {
+                    // Reject duplicates
+                    bool dup = false;
+                    for (int j = 0; j < (int)app.classes.size(); ++j)
+                        if (j != i && app.classes[j] == trimmed) { dup = true; break; }
+                    if (!dup) app.classes[i] = trimmed;
+                }
+                editing_cls = -1;
+            } else if (ImGui::IsItemDeactivated()) {
+                // Lost focus without Enter — discard
+                editing_cls = -1;
+            }
+        } else {
+            // ── Normal selectable row ─────────────────────────────────────
+            bool active = (i == app.active_cls);
+            if (active) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 220, 80, 255));
 
-        if (ImGui::Selectable(app.classes[i].c_str(), active,
-                              ImGuiSelectableFlags_None, ImVec2(-30, 0)))
-            app.active_cls = i;
+            if (ImGui::Selectable(app.classes[i].c_str(), active,
+                                  ImGuiSelectableFlags_None, ImVec2(sel_w, 0)))
+                app.active_cls = i;
 
-        if (active) ImGui::PopStyleColor();
+            if (active) ImGui::PopStyleColor();
 
-        // Delete button (only if more than one class)
-        if (app.classes.size() > 1) {
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 14);
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0,0,0,0));
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Double-click to rename");
+
+            // Double-click → enter rename mode
+            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                editing_cls = i;
+                strncpy(edit_buf, app.classes[i].c_str(), sizeof(edit_buf) - 1);
+                edit_buf[sizeof(edit_buf) - 1] = '\0';
+                focus_edit = true;
+            }
+        }
+
+        // Delete button — only when there are 2+ classes
+        if (show_del) {
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 35, 35, 220));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(200, 55, 55, 255));
+            ImGui::PushStyleColor(ImGuiCol_Text,          IM_COL32(255, 160, 160, 255));
             if (ImGui::SmallButton("×")) {
-                // Reassign any points that used this class
+                if (editing_cls == i) editing_cls = -1;
+                // Remap all point class IDs
                 for (auto& img : app.images)
                     for (auto& pt : img.pts) {
-                        if (pt.class_id == i)   pt.class_id = 0;
+                        if (pt.class_id == i)    pt.class_id = 0;
                         else if (pt.class_id > i) pt.class_id--;
                     }
                 app.classes.erase(app.classes.begin() + i);
                 app.active_cls = std::min(app.active_cls, (int)app.classes.size() - 1);
-                ImGui::PopStyleColor();
+                ImGui::PopStyleColor(3);
                 ImGui::PopID();
                 break;
             }
-            ImGui::PopStyleColor();
+            ImGui::PopStyleColor(3);
         }
 
         ImGui::PopID();
     }
 
-    // Add class row
+    // ── Add class row ─────────────────────────────────────────────────────────
     ImGui::Spacing();
-    ImGui::SetNextItemWidth(-60);
+
+    // Refocus input after successful add
+    static bool focus_add = false;
+    if (focus_add) { ImGui::SetKeyboardFocusHere(); focus_add = false; }
+
+    ImGui::SetNextItemWidth(-62.0f);
     bool enter = ImGui::InputText("##newcls", app.cls_buf, sizeof(app.cls_buf),
                                   ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    if ((ImGui::Button("Add") || enter) && app.cls_buf[0] != '\0') {
-        app.classes.emplace_back(app.cls_buf);
+    bool do_add = ImGui::Button("Add", ImVec2(-1, 0)) || enter;
+    if (do_add && app.cls_buf[0] != '\0') {
+        // Reject duplicates silently (trim first)
+        std::string name(app.cls_buf);
+        size_t s = name.find_first_not_of(' ');
+        size_t e2 = name.find_last_not_of(' ');
+        name = (s == std::string::npos) ? "" : name.substr(s, e2 - s + 1);
+        if (!name.empty()) {
+            bool dup = false;
+            for (const auto& c : app.classes) if (c == name) { dup = true; break; }
+            if (!dup) {
+                app.classes.emplace_back(name);
+                app.active_cls = (int)app.classes.size() - 1; // auto-select new class
+            }
+        }
         app.cls_buf[0] = '\0';
+        focus_add = true;  // return focus to input for rapid entry
     }
 
     // ── Points for current image ──────────────────────────────────────────────
