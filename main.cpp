@@ -17,6 +17,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <queue>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -96,15 +98,15 @@ struct App {
     // Export
     char export_stem[256] = "annotations";
 
-    // ── Shape annotation (polygon draw mode) ──────────────────────────────────
-    bool               draw_mode_active  = false;
-    std::vector<ImVec2> draw_verts;        // placed vertices in image-space
-    bool               draw_closed       = false; // true once user closes the shape
+    // ── Object fill mode ──────────────────────────────────────────────────────
+    bool         fill_mode_active  = false;
+    int          fill_tolerance    = 30;    // per-channel Chebyshev distance for flood fill
+    int          fill_point_count  = 200;   // N points to scatter across the detected region
 
-    // Distribution popup state (persists across open/close of the modal)
-    bool draw_dist_pending  = false; // triggers OpenPopup on the next frame
-    int  dist_perimeter_n   = 16;    // points distributed along the perimeter
-    int  dist_grid_spacing  = 30;    // pixel spacing for interior grid (closed only)
+    // State while a fill result is waiting for the modal
+    std::vector<ImVec2> pending_mask;       // pixel coords of the flood-filled object
+    SDL_Texture*        fill_mask_tex = nullptr; // semi-transparent overlay rendered over image
+    bool                fill_dist_pending = false; // set true to open the modal next frame
 };
 
 // ── Pixel sampling ────────────────────────────────────────────────────────────
@@ -358,163 +360,165 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
         SDL_Log("Loaded %d point(s) from CSV for %s", (int)entry.pts.size(), target.c_str());
 }
 
-// ── Geometry helpers ──────────────────────────────────────────────────────────
+// ── Object fill: flood fill + point distribution ──────────────────────────────
 
-// Ray-casting point-in-polygon (image-space)
-static bool point_in_polygon(const std::vector<ImVec2>& poly, float px, float py) {
-    int n = (int)poly.size();
-    bool inside = false;
-    for (int i = 0, j = n - 1; i < n; j = i++) {
-        float xi = poly[i].x, yi = poly[i].y;
-        float xj = poly[j].x, yj = poly[j].y;
-        if (((yi > py) != (yj > py)) &&
-            (px < (xj - xi) * (py - yi) / (yj - yi) + xi))
-            inside = !inside;
-    }
-    return inside;
-}
+static constexpr int FILL_MAX_PIXELS = 2'000'000; // safety cap
 
-// Distribute n evenly-spaced points along a polyline / closed polygon perimeter
-static std::vector<ImVec2> distribute_perimeter(
-        const std::vector<ImVec2>& verts, int n, bool closed) {
-    std::vector<ImVec2> out;
-    int m = (int)verts.size();
-    if (m < 2 || n <= 0) return out;
+// BFS flood fill in image-space.
+// Tolerance = max allowed difference in any single channel (Chebyshev distance).
+// Returns all pixel coordinates belonging to the connected region.
+static std::vector<ImVec2> flood_fill_object(
+        const ImageEntry& img, int sx, int sy, int tolerance) {
 
-    int edge_count = closed ? m : m - 1;
+    std::vector<ImVec2> mask;
+    if (img.pixels.empty() || sx < 0 || sy < 0 || sx >= img.w || sy >= img.h)
+        return mask;
 
-    // Build cumulative arc-length table
-    std::vector<float> arc(edge_count + 1, 0.0f);
-    for (int i = 0; i < edge_count; ++i) {
-        const ImVec2& a = verts[i];
-        const ImVec2& b = verts[(i + 1) % m];
-        arc[i + 1] = arc[i] + std::hypotf(b.x - a.x, b.y - a.y);
-    }
-    float total = arc.back();
-    if (total < 1e-5f) return out;
+    // Seed color
+    const int s_idx = (sy * img.w + sx) * 4;
+    const int seed_r = img.pixels[s_idx + 0];
+    const int seed_g = img.pixels[s_idx + 1];
+    const int seed_b = img.pixels[s_idx + 2];
 
-    float step = total / (float)n;
-    for (int k = 0; k < n; ++k) {
-        float t = k * step;
-        // Binary search for the segment containing t
-        int lo = 0, hi = edge_count - 1;
-        while (lo < hi) {
-            int mid = (lo + hi) / 2;
-            if (arc[mid + 1] < t) lo = mid + 1; else hi = mid;
+    // Visited bit-array (flat)
+    std::vector<bool> visited(img.w * img.h, false);
+    visited[(size_t)sy * img.w + sx] = true;
+
+    std::queue<std::pair<int,int>> q;
+    q.push({sx, sy});
+
+    static constexpr int DX[4] = { 1, -1, 0,  0 };
+    static constexpr int DY[4] = { 0,  0, 1, -1 };
+
+    while (!q.empty() && (int)mask.size() < FILL_MAX_PIXELS) {
+        auto [x, y] = q.front(); q.pop();
+        mask.push_back({ (float)x, (float)y });
+
+        for (int d = 0; d < 4; ++d) {
+            int nx = x + DX[d];
+            int ny = y + DY[d];
+            if (nx < 0 || ny < 0 || nx >= img.w || ny >= img.h) continue;
+            size_t vi = (size_t)ny * img.w + nx;
+            if (visited[vi]) continue;
+            visited[vi] = true;
+
+            int p = (ny * img.w + nx) * 4;
+            // Chebyshev per-channel tolerance: all channels must be within tolerance
+            int dr = std::abs((int)img.pixels[p + 0] - seed_r);
+            int dg = std::abs((int)img.pixels[p + 1] - seed_g);
+            int db = std::abs((int)img.pixels[p + 2] - seed_b);
+            if (std::max({dr, dg, db}) <= tolerance)
+                q.push({nx, ny});
         }
-        float seg = arc[lo + 1] - arc[lo];
-        float alpha = (seg > 1e-7f) ? (t - arc[lo]) / seg : 0.0f;
-        const ImVec2& a = verts[lo];
-        const ImVec2& b = verts[(lo + 1) % m];
-        out.push_back({ a.x + alpha * (b.x - a.x),
-                        a.y + alpha * (b.y - a.y) });
     }
-    return out;
+    return mask;
 }
 
-// Fill the interior of a closed polygon with a regular grid
-static std::vector<ImVec2> grid_infill_polygon(
-        const std::vector<ImVec2>& poly, float spacing) {
-    std::vector<ImVec2> out;
-    if ((int)poly.size() < 3 || spacing < 1.0f) return out;
-
-    float minx = poly[0].x, maxx = poly[0].x;
-    float miny = poly[0].y, maxy = poly[0].y;
-    for (const auto& v : poly) {
-        minx = std::min(minx, v.x); maxx = std::max(maxx, v.x);
-        miny = std::min(miny, v.y); maxy = std::max(maxy, v.y);
+// Build a semi-transparent SDL_Texture highlighting the mask pixels.
+// Called once after flood fill; rendered as an overlay above the image.
+static SDL_Texture* create_mask_texture(SDL_Renderer* ren,
+        const std::vector<ImVec2>& mask, int w, int h) {
+    if (mask.empty()) return nullptr;
+    // RGBA buffer — all transparent, mask pixels painted cyan at ~50% alpha
+    std::vector<uint8_t> buf((size_t)w * h * 4, 0);
+    for (const auto& p : mask) {
+        int x = (int)p.x, y = (int)p.y;
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        int i = (y * w + x) * 4;
+        buf[i+0] = 50;   // R
+        buf[i+1] = 200;  // G
+        buf[i+2] = 255;  // B
+        buf[i+3] = 120;  // A — ~47% opacity
     }
-    // Center the grid inside the bounding box
-    float offx = fmodf(maxx - minx, spacing) * 0.5f;
-    float offy = fmodf(maxy - miny, spacing) * 0.5f;
-    for (float y = miny + offy; y <= maxy; y += spacing)
-        for (float x = minx + offx; x <= maxx; x += spacing)
-            if (point_in_polygon(poly, x, y))
-                out.push_back({ x, y });
-    return out;
+    SDL_Surface* surf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32,
+                                              buf.data(), w * 4);
+    if (!surf) return nullptr;
+    SDL_Texture* tex = SDL_CreateTextureFromSurface(ren, surf);
+    SDL_DestroySurface(surf);
+    if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    return tex;
 }
 
-// Generate and commit all distribution points into the current image
-static void commit_drawn_shape(App& app) {
-    if (app.cur < 0 || app.images.empty() || app.draw_verts.size() < 2) return;
-
+// Uniform random sample of n points from the mask; add to current image.
+static void commit_fill(App& app) {
+    if (app.cur < 0 || app.images.empty() || app.pending_mask.empty()) return;
     auto& img = app.images[app.cur];
-    const auto& verts = app.draw_verts;
 
-    // Perimeter points — always generated
-    for (const auto& p : distribute_perimeter(verts, app.dist_perimeter_n, app.draw_closed)) {
-        ImU32 col = sample_nearby_color(img, p.x, p.y);
-        img.pts.push_back({ p.x, p.y, app.active_cls, col });
+    int n = std::min(app.fill_point_count, (int)app.pending_mask.size());
+
+    // Fisher-Yates shuffle then take first n
+    std::mt19937 rng{ std::random_device{}() };
+    std::shuffle(app.pending_mask.begin(), app.pending_mask.end(), rng);
+
+    for (int i = 0; i < n; ++i) {
+        float px = app.pending_mask[i].x;
+        float py = app.pending_mask[i].y;
+        ImU32 col = sample_nearby_color(img, px, py);
+        img.pts.push_back({ px, py, app.active_cls, col });
     }
 
-    // Grid infill — closed shapes only
-    if (app.draw_closed && app.dist_grid_spacing > 0) {
-        for (const auto& p : grid_infill_polygon(verts, (float)app.dist_grid_spacing)) {
-            ImU32 col = sample_nearby_color(img, p.x, p.y);
-            img.pts.push_back({ p.x, p.y, app.active_cls, col });
-        }
+    // Clear the mask + overlay; keep fill_mode_active so the user
+    // can immediately click another object without pressing a button again.
+    app.pending_mask.clear();
+    if (app.fill_mask_tex) {
+        SDL_DestroyTexture(app.fill_mask_tex);
+        app.fill_mask_tex = nullptr;
     }
-
-    app.draw_verts.clear();
-    app.draw_mode_active = false;
-    app.draw_closed      = false;
-    app.selected_pt      = -1;
+    app.selected_pt = -1;
 }
 
-// ── Distribution modal ────────────────────────────────────────────────────────
-// Called every frame from the main loop.  Uses ImGui's popup system so it
-// floats above all panels regardless of which window opened it.
+// Clear the pending mask without committing (modal Cancel or ESC).
+static void cancel_pending_fill(App& app) {
+    app.pending_mask.clear();
+    if (app.fill_mask_tex) {
+        SDL_DestroyTexture(app.fill_mask_tex);
+        app.fill_mask_tex = nullptr;
+    }
+}
 
-static void draw_distribution_popup(App& app) {
-    // Trigger open exactly once per draw sequence
-    if (app.draw_dist_pending) {
-        ImGui::OpenPopup("Distribute Points##modal");
-        app.draw_dist_pending = false;
+// ── Fill modal ────────────────────────────────────────────────────────────────
+
+static void draw_fill_popup(App& app) {
+    if (app.fill_dist_pending) {
+        ImGui::OpenPopup("Generate Points##fill_modal");
+        app.fill_dist_pending = false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(310.0f, 0.0f), ImGuiCond_Always);
-    if (!ImGui::BeginPopupModal("Distribute Points##modal", nullptr,
+    ImGui::SetNextWindowSize(ImVec2(320.0f, 0.0f), ImGuiCond_Always);
+    if (!ImGui::BeginPopupModal("Generate Points##fill_modal", nullptr,
                                 ImGuiWindowFlags_AlwaysAutoResize))
         return;
 
-    // Shape summary
-    ImGui::TextDisabled("%d vertices  ·  %s",
-        (int)app.draw_verts.size(),
-        app.draw_closed ? "closed polygon" : "open polyline");
+    int mask_sz = (int)app.pending_mask.size();
+    bool capped = (mask_sz >= FILL_MAX_PIXELS);
+
+    // Object region summary
+    ImGui::TextDisabled("Detected region:  %d pixel%s%s",
+        mask_sz, mask_sz == 1 ? "" : "s",
+        capped ? "  (capped)" : "");
     ImGui::Separator();
     ImGui::Spacing();
 
-    // ── Perimeter ──────────────────────────────────────────────────────────
-    ImGui::Text("Perimeter points");
+    // N points slider — clamp to available mask pixels
+    int max_pts = std::max(1, mask_sz);
+    app.fill_point_count = std::clamp(app.fill_point_count, 1, max_pts);
+
+    ImGui::Text("Points to generate");
     ImGui::SetNextItemWidth(-1);
-    ImGui::SliderInt("##perim", &app.dist_perimeter_n, 2, 256);
-    ImGui::SameLine(); // SameLine only used to show the InputInt inline
-    // also allow direct typing
-    ImGui::SetNextItemWidth(56.0f);
-    // (slider already committed, just show the value as read-only text)
+    ImGui::SliderInt("##npts", &app.fill_point_count, 1,
+                     std::min(max_pts, 10000), "%d");
+    // Also allow direct typing
+    ImGui::SetNextItemWidth(80.0f);
+    ImGui::InputInt("##npts_input", &app.fill_point_count, 1, 10);
+    app.fill_point_count = std::clamp(app.fill_point_count, 1, max_pts);
 
-    // ── Grid infill (closed only) ───────────────────────────────────────────
-    int infill_count = 0;
-    if (app.draw_closed) {
-        ImGui::Spacing();
-        ImGui::Text("Grid spacing  (px)");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderInt("##grid", &app.dist_grid_spacing, 4, 300);
-
-        // Live preview: recompute infill count as the slider moves
-        if (!app.draw_verts.empty() && app.dist_grid_spacing > 0)
-            infill_count = (int)grid_infill_polygon(
-                app.draw_verts, (float)app.dist_grid_spacing).size();
-    }
-
-    // Summary line
+    // Coverage feedback
+    float coverage = (mask_sz > 0)
+        ? 100.0f * (float)app.fill_point_count / (float)mask_sz
+        : 0.0f;
     ImGui::Spacing();
-    if (app.draw_closed)
-        ImGui::TextDisabled("→  %d perimeter  +  %d infill  =  %d points total",
-            app.dist_perimeter_n, infill_count,
-            app.dist_perimeter_n + infill_count);
-    else
-        ImGui::TextDisabled("→  %d points along path", app.dist_perimeter_n);
+    ImGui::TextDisabled("Coverage:  %.1f%% of detected region  (%d / %d px)",
+        coverage, app.fill_point_count, mask_sz);
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -523,22 +527,18 @@ static void draw_distribution_popup(App& app) {
     float hw = (ImGui::GetContentRegionAvail().x
                 - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
 
-    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 110,  60, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 60, 150,  85, 255));
+    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 120,  65, 255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 60, 160,  90, 255));
     if (ImGui::Button("Apply", ImVec2(hw, 0))) {
-        commit_drawn_shape(app);
+        commit_fill(app);
         ImGui::CloseCurrentPopup();
     }
     ImGui::PopStyleColor(2);
-
     ImGui::SameLine();
-
     ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110,  40,  40, 255));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160,  60,  60, 255));
     if (ImGui::Button("Cancel", ImVec2(-1, 0))) {
-        app.draw_verts.clear();
-        app.draw_mode_active = false;
-        app.draw_closed      = false;
+        cancel_pending_fill(app);
         ImGui::CloseCurrentPopup();
     }
     ImGui::PopStyleColor(2);
@@ -783,42 +783,38 @@ static void draw_panel_annotations(App& app) {
         focus_add = true;
     }
 
-    // ── Shape Annotation ──────────────────────────────────────────────────────
+    // ── Object Fill ───────────────────────────────────────────────────────────
     ImGui::Spacing();
-    ImGui::SeparatorText("Shape Annotation");
+    ImGui::SeparatorText("Object Fill");
 
-    if (app.draw_mode_active) {
-        // Active: show live status and cancel
-        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
-            "Drawing  (%d vert%s)",
-            (int)app.draw_verts.size(),
-            app.draw_verts.size() == 1 ? "ex" : "ices");
-        ImGui::TextDisabled("Click canvas to place vertices");
-        if (app.draw_verts.size() >= 3)
-            ImGui::TextDisabled("Click 1st vertex to close shape");
-        ImGui::TextDisabled("Enter = open path  |  Esc = cancel");
+    bool no_image = (app.cur < 0 || app.images.empty());
+
+    if (app.fill_mode_active) {
+        ImGui::TextColored(ImVec4(0.3f, 0.85f, 1.0f, 1.0f), "Fill Mode  ON");
+        ImGui::TextDisabled("Click any object to detect it");
+        ImGui::TextDisabled("Tolerance: per-channel color distance");
+        ImGui::Spacing();
+        // Tolerance slider — tunable before clicking
+        ImGui::Text("Tolerance");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderInt("##tol", &app.fill_tolerance, 1, 128);
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 40, 40, 255));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160, 60, 60, 255));
-        if (ImGui::Button("Cancel Draw", ImVec2(-1, 0))) {
-            app.draw_verts.clear();
-            app.draw_mode_active = false;
-            app.draw_closed      = false;
+        if (ImGui::Button("Exit Fill Mode", ImVec2(-1, 0))) {
+            cancel_pending_fill(app);
+            app.fill_mode_active = false;
         }
         ImGui::PopStyleColor(2);
     } else {
-        bool no_image = (app.cur < 0 || app.images.empty());
         if (no_image) ImGui::BeginDisabled();
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(55, 85, 145, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(75, 115, 185, 255));
-        if (ImGui::Button("Draw Polygon", ImVec2(-1, 0))) {
-            app.draw_mode_active = true;
-            app.draw_verts.clear();
-            app.draw_closed = false;
-        }
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(30, 100, 160, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(50, 135, 205, 255));
+        if (ImGui::Button("Fill Object", ImVec2(-1, 0)))
+            app.fill_mode_active = true;
         ImGui::PopStyleColor(2);
         if (no_image) ImGui::EndDisabled();
-        ImGui::TextDisabled("Place shape, then distribute\npoints along its perimeter / fill");
+        ImGui::TextDisabled("Click an object to auto-detect\nits outline and fill it with points");
     }
 
     // ── Points for current image ──────────────────────────────────────────────
@@ -1015,54 +1011,13 @@ static void draw_canvas(App& app) {
             }
         }
 
-        // ── In-progress polygon overlay ────────────────────────────────────
-        if (app.draw_mode_active && !app.draw_verts.empty()) {
-            const ImU32 LINE_COL  = IM_COL32(255, 220, 60, 210);
-            const ImU32 VERT_COL  = IM_COL32(255, 220, 60, 255);
-            const ImU32 CLOSE_COL = IM_COL32(100, 255, 120, 255); // green = snap target
-            const ImU32 FILL_COL  = IM_COL32(255, 220, 60,  28);  // very faint fill preview
-
-            int nv = (int)app.draw_verts.size();
-
-            // Faint filled interior preview (closed polygon with 3+ verts)
-            if (nv >= 3) {
-                std::vector<ImVec2> screen_verts(nv);
-                for (int i = 0; i < nv; ++i)
-                    screen_verts[i] = img_to_screen(app, app.draw_verts[i].x, app.draw_verts[i].y);
-                dl->AddConvexPolyFilled(screen_verts.data(), nv, FILL_COL);
-            }
-
-            // Edges between placed vertices
-            for (int i = 0; i + 1 < nv; ++i) {
-                ImVec2 a = img_to_screen(app, app.draw_verts[i].x,     app.draw_verts[i].y);
-                ImVec2 b = img_to_screen(app, app.draw_verts[i + 1].x, app.draw_verts[i + 1].y);
-                dl->AddLine(a, b, LINE_COL, 1.5f);
-            }
-
-            // Rubber-band: last vertex → current mouse position
-            if (app.cursor_in_canvas) {
-                ImVec2 last = img_to_screen(app, app.draw_verts.back().x, app.draw_verts.back().y);
-                ImVec2 cur  = ImGui::GetMousePos();
-                dl->AddLine(last, cur, IM_COL32(255, 220, 60, 90), 1.2f);
-                // Close preview: also draw from cursor back to first vertex if 2+ verts
-                if (nv >= 2) {
-                    ImVec2 first = img_to_screen(app, app.draw_verts[0].x, app.draw_verts[0].y);
-                    dl->AddLine(cur, first, IM_COL32(100, 255, 120, 55), 1.0f);
-                }
-            }
-
-            // Vertex dots
-            for (int i = 0; i < nv; ++i) {
-                ImVec2 sp = img_to_screen(app, app.draw_verts[i].x, app.draw_verts[i].y);
-                // First vertex: green when >=3 verts (snap target to close)
-                bool is_close_target = (i == 0 && nv >= 3);
-                ImU32 vc = is_close_target ? CLOSE_COL : VERT_COL;
-                float radius = is_close_target ? 6.0f : 4.5f;
-                dl->AddCircleFilled(sp, radius + 2.0f, IM_COL32(0, 0, 0, 150));
-                dl->AddCircleFilled(sp, radius, vc);
-                if (is_close_target)
-                    dl->AddCircle(sp, radius + 4.0f, IM_COL32(100, 255, 120, 160), 0, 1.5f);
-            }
+        // ── Object fill mask overlay ───────────────────────────────────────
+        // When a fill result is waiting for the modal, show the detected
+        // region as a semi-transparent cyan tint over the image.
+        if (app.fill_mask_tex) {
+            ImVec2 tl_img = img_to_screen(app, 0.0f,         0.0f);
+            ImVec2 br_img = img_to_screen(app, (float)img.w, (float)img.h);
+            dl->AddImage((ImTextureID)(uintptr_t)app.fill_mask_tex, tl_img, br_img);
         }
 
         dl->PopClipRect();
@@ -1070,16 +1025,23 @@ static void draw_canvas(App& app) {
         // ── Crosshair cursor + preview dot ────────────────────────────────
         if (app.cursor_in_canvas && app.hovered_pt < 0) {
             ImVec2 mp  = ImGui::GetMousePos();
-            // Sample the pixel color the next point would receive
             ImU32 col = sample_nearby_color(img, app.img_cursor_x, app.img_cursor_y);
-            // Full-width / full-height lines (thin, subtle)
             dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
                         IM_COL32(255,255,255,30), 1.0f);
             dl->AddLine({ mp.x, app.canvas_pos.y }, { mp.x, cBR.y },
                         IM_COL32(255,255,255,30), 1.0f);
-            // Preview dot showing actual sampled color
-            dl->AddCircleFilled(mp, 5.5f, IM_COL32(0,0,0,180));
-            dl->AddCircleFilled(mp, 4.5f, col);
+            // In fill mode use a crosshair target reticle; otherwise plain dot
+            if (app.fill_mode_active && app.pending_mask.empty()) {
+                dl->AddCircle      (mp, 8.0f,  IM_COL32( 50,200,255,220), 0, 1.5f);
+                dl->AddCircleFilled(mp, 2.5f,  IM_COL32( 50,200,255,255));
+                dl->AddLine({ mp.x-12, mp.y }, { mp.x-5, mp.y }, IM_COL32(50,200,255,200), 1.2f);
+                dl->AddLine({ mp.x+ 5, mp.y }, { mp.x+12, mp.y}, IM_COL32(50,200,255,200), 1.2f);
+                dl->AddLine({ mp.x, mp.y-12 }, { mp.x, mp.y-5 }, IM_COL32(50,200,255,200), 1.2f);
+                dl->AddLine({ mp.x, mp.y+ 5 }, { mp.x, mp.y+12}, IM_COL32(50,200,255,200), 1.2f);
+            } else {
+                dl->AddCircleFilled(mp, 5.5f, IM_COL32(0,0,0,180));
+                dl->AddCircleFilled(mp, 4.5f, col);
+            }
         }
 
     } else {
@@ -1091,16 +1053,21 @@ static void draw_canvas(App& app) {
                     IM_COL32(100, 100, 110, 255), msg);
     }
 
-    // Draw-mode canvas border + corner label (drawn outside clip so always visible)
-    if (app.draw_mode_active) {
-        dl->AddRect(app.canvas_pos, cBR, IM_COL32(255, 220, 60, 180), 0, 0, 2.5f);
-        const char* lbl = "  DRAW MODE  ";
+    // Fill-mode canvas border + corner label
+    if (app.fill_mode_active) {
+        ImU32 border_col = app.pending_mask.empty()
+            ? IM_COL32( 50, 200, 255, 180)   // waiting for click — cyan
+            : IM_COL32(255, 200,  50, 180);   // mask pending modal — amber
+        dl->AddRect(app.canvas_pos, cBR, border_col, 0, 0, 2.5f);
+        const char* lbl = app.pending_mask.empty()
+            ? "  FILL MODE — click an object  "
+            : "  FILL MODE — confirm or cancel  ";
         ImVec2 ls = ImGui::CalcTextSize(lbl);
         ImVec2 lp = { app.canvas_pos.x + 6.0f, app.canvas_pos.y + 6.0f };
         dl->AddRectFilled({ lp.x - 2, lp.y - 1 },
                           { lp.x + ls.x + 2, lp.y + ls.y + 1 },
                           IM_COL32(0, 0, 0, 160), 3.0f);
-        dl->AddText(lp, IM_COL32(255, 220, 60, 255), lbl);
+        dl->AddText(lp, border_col, lbl);
     }
 
     // ── Input: InvisibleButton covers the canvas ───────────────────────────
@@ -1170,34 +1137,27 @@ static void draw_canvas(App& app) {
 
     // ── Left-click ────────────────────────────────────────────────────────────
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning) {
-        if (app.draw_mode_active && has_image) {
-            // In draw mode: check if clicking near the first vertex to close
-            bool did_close = false;
-            if ((int)app.draw_verts.size() >= 3) {
-                ImVec2 first_sp = img_to_screen(app, app.draw_verts[0].x, app.draw_verts[0].y);
-                if (std::hypotf(mouse.x - first_sp.x, mouse.y - first_sp.y) < HOVER_RADIUS_PX * 1.5f) {
-                    app.draw_closed       = true;
-                    app.draw_dist_pending = true;
-                    did_close = true;
-                }
+        if (app.fill_mode_active && has_image && app.pending_mask.empty()) {
+            // Flood fill from the clicked pixel
+            auto& cur_img = app.images[app.cur];
+            int sx = (int)std::clamp(img_mp.x, 0.0f, (float)(cur_img.w - 1));
+            int sy = (int)std::clamp(img_mp.y, 0.0f, (float)(cur_img.h - 1));
+            app.pending_mask = flood_fill_object(cur_img, sx, sy, app.fill_tolerance);
+            if (!app.pending_mask.empty()) {
+                // Build overlay texture and open the modal
+                if (app.fill_mask_tex) SDL_DestroyTexture(app.fill_mask_tex);
+                app.fill_mask_tex   = create_mask_texture(
+                    app.renderer, app.pending_mask, cur_img.w, cur_img.h);
+                app.fill_dist_pending = true;
             }
-            if (!did_close) {
-                // Add a new vertex (clamped to image)
-                const auto& img = app.images[app.cur];
-                app.draw_verts.push_back({
-                    std::clamp(img_mp.x, 0.0f, (float)img.w),
-                    std::clamp(img_mp.y, 0.0f, (float)img.h)
-                });
-            }
-        } else if (has_image) {
-            // Normal annotation mode
+        } else if (!app.fill_mode_active && has_image) {
+            // Normal annotation: select hovered point or place a new one
             if (app.hovered_pt >= 0) {
                 app.selected_pt = (app.selected_pt == app.hovered_pt) ? -1 : app.hovered_pt;
             } else {
                 auto& cur_img = app.images[app.cur];
                 float ix = std::clamp(img_mp.x, 0.0f, (float)cur_img.w);
                 float iy = std::clamp(img_mp.y, 0.0f, (float)cur_img.h);
-                // Sample the dominant nearby color from raw pixels at placement time
                 ImU32 col = sample_nearby_color(cur_img, ix, iy);
                 cur_img.pts.push_back({ ix, iy, app.active_cls, col });
                 app.selected_pt = (int)cur_img.pts.size() - 1;
@@ -1205,13 +1165,10 @@ static void draw_canvas(App& app) {
         }
     }
 
-    // ── Right-click ───────────────────────────────────────────────────────────
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !app.is_panning) {
-        if (app.draw_mode_active) {
-            // Undo last placed vertex
-            if (!app.draw_verts.empty())
-                app.draw_verts.pop_back();
-        } else if (app.hovered_pt >= 0 && has_image) {
+    // ── Right-click: delete hovered point (normal mode only) ─────────────────
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !app.is_panning
+            && !app.fill_mode_active) {
+        if (app.hovered_pt >= 0 && has_image) {
             app.images[app.cur].pts.erase(
                 app.images[app.cur].pts.begin() + app.hovered_pt);
             app.hovered_pt  = -1;
@@ -1221,50 +1178,38 @@ static void draw_canvas(App& app) {
 
     // Keyboard shortcuts (skip if typing in any text box)
     if (!io_wants_text) {
-        if (app.draw_mode_active) {
-            // ── Draw mode keys ────────────────────────────────────────────
-            // Enter → finalize as open polyline
-            if (ImGui::IsKeyPressed(ImGuiKey_Enter) && (int)app.draw_verts.size() >= 2) {
-                app.draw_closed       = false;
-                app.draw_dist_pending = true;
-            }
-            // Z → undo last vertex
-            if (ImGui::IsKeyPressed(ImGuiKey_Z) && !app.draw_verts.empty())
-                app.draw_verts.pop_back();
-        } else {
-            // ── Normal mode keys ──────────────────────────────────────────
-            // F → fit image
-            if (ImGui::IsKeyPressed(ImGuiKey_F)) fit_image(app);
+        // F → fit image
+        if (ImGui::IsKeyPressed(ImGuiKey_F)) fit_image(app);
 
-            // Delete / Backspace → remove selected point
-            if ((ImGui::IsKeyPressed(ImGuiKey_Delete) ||
-                 ImGui::IsKeyPressed(ImGuiKey_Backspace)) &&
-                 app.selected_pt >= 0 && has_image) {
-                auto& pts = app.images[app.cur].pts;
-                if (app.selected_pt < (int)pts.size()) {
-                    pts.erase(pts.begin() + app.selected_pt);
-                    app.selected_pt = -1;
-                }
-            }
-
-            // ← / → → navigate images
-            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && app.cur > 0) {
-                app.cur--;
+        // Delete / Backspace → remove selected point (normal mode only)
+        if (!app.fill_mode_active &&
+            (ImGui::IsKeyPressed(ImGuiKey_Delete) ||
+             ImGui::IsKeyPressed(ImGuiKey_Backspace)) &&
+             app.selected_pt >= 0 && has_image) {
+            auto& pts = app.images[app.cur].pts;
+            if (app.selected_pt < (int)pts.size()) {
+                pts.erase(pts.begin() + app.selected_pt);
                 app.selected_pt = -1;
-                app.pending_fit  = true;
             }
-            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) &&
-                app.cur < (int)app.images.size() - 1) {
-                app.cur++;
-                app.selected_pt = -1;
-                app.pending_fit  = true;
-            }
+        }
 
-            // Number keys 1-8 → switch active class
-            for (int k = 0; k < std::min((int)app.classes.size(), 8); ++k) {
-                if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k)))
-                    app.active_cls = k;
-            }
+        // ← / → → navigate images
+        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && app.cur > 0) {
+            app.cur--;
+            app.selected_pt = -1;
+            app.pending_fit  = true;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) &&
+            app.cur < (int)app.images.size() - 1) {
+            app.cur++;
+            app.selected_pt = -1;
+            app.pending_fit  = true;
+        }
+
+        // Number keys 1-8 → switch active class
+        for (int k = 0; k < std::min((int)app.classes.size(), 8); ++k) {
+            if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k)))
+                app.active_cls = k;
         }
     }
 
@@ -1387,7 +1332,7 @@ int main(int argc, char* argv[]) {
     while (app.running) {
         // ── Determine whether we need continuous updates this iteration ──────
         bool continuous = app.cursor_in_canvas   // live color preview under cursor
-                       || app.draw_mode_active   // rubber-band polygon line
+                       || app.fill_mode_active   // fill mode active (cursor reticle animates)
                        || app.is_panning;        // smooth pan feedback
         int wait_ms = continuous ? 16 : 200;
 
@@ -1405,10 +1350,13 @@ int main(int argc, char* argv[]) {
                     break;
                 case SDL_EVENT_KEY_DOWN:
                     if (ev.key.key == SDLK_ESCAPE) {
-                        if (app.draw_mode_active) {
-                            app.draw_verts.clear();
-                            app.draw_mode_active = false;
-                            app.draw_closed      = false;
+                        if (app.fill_mode_active) {
+                            // First Esc clears any pending mask; second exits fill mode
+                            if (!app.pending_mask.empty()) {
+                                cancel_pending_fill(app);
+                            } else {
+                                app.fill_mode_active = false;
+                            }
                         } else {
                             app.running = false;
                         }
@@ -1451,7 +1399,7 @@ int main(int argc, char* argv[]) {
         draw_panel_images(app);
         draw_panel_annotations(app);
         draw_canvas(app);
-        draw_distribution_popup(app);
+        draw_fill_popup(app);      // modal: opens after flood fill detects an object
         draw_statusbar(app);
 
         ImGui::Render();
@@ -1464,6 +1412,8 @@ int main(int argc, char* argv[]) {
     // Cleanup
     for (auto& img : app.images)
         SDL_DestroyTexture(img.tex);
+    if (app.fill_mask_tex)
+        SDL_DestroyTexture(app.fill_mask_tex);
 
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
