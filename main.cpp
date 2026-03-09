@@ -29,34 +29,24 @@ static constexpr float MIN_ZOOM        = 0.05f;
 static constexpr float MAX_ZOOM        = 24.0f;
 static constexpr float HOVER_RADIUS_PX = 10.0f;  // screen pixels for pick/hover
 
-static const ImU32 DEFAULT_CLASS_COLORS[] = {
-    IM_COL32(255,  80,  80, 255),  // red
-    IM_COL32( 80, 210,  80, 255),  // green
-    IM_COL32( 80, 150, 255, 255),  // blue
-    IM_COL32(255, 200,  50, 255),  // yellow
-    IM_COL32(200,  80, 255, 255),  // purple
-    IM_COL32( 50, 220, 200, 255),  // teal
-    IM_COL32(255, 140,  50, 255),  // orange
-    IM_COL32(255,  80, 200, 255),  // pink
-};
-static constexpr int NUM_CLASS_COLORS = 8;
-
 // ── Data Structures ───────────────────────────────────────────────────────────
 
 struct LabelClass {
     std::string name;
-    ImU32       color = IM_COL32(255, 80, 80, 255);
+    bool        visible = true;   // hide/show all points of this class on canvas
 };
 
 struct AnnotPoint {
     float x = 0, y = 0;   // image-space pixel coordinates (origin = top-left)
     int   class_id = 0;
+    ImU32 color = IM_COL32(200, 200, 200, 255);  // sampled from nearby image pixels
 };
 
 struct ImageEntry {
     fs::path                path;
     int                     w = 0, h = 0;
-    SDL_Texture*            tex = nullptr;
+    SDL_Texture*            tex    = nullptr;
+    std::vector<uint8_t>    pixels; // raw RGBA, row-major, always kept for sampling
     std::vector<AnnotPoint> pts;
 };
 
@@ -72,7 +62,7 @@ struct App {
     bool pending_fit = false; // fit image into canvas on next valid frame
 
     // Label classes
-    std::vector<LabelClass> classes    = { {"point", DEFAULT_CLASS_COLORS[0]} };
+    std::vector<LabelClass> classes    = { {"point"} };
     int                     active_cls = 0;
     char                    cls_buf[64] = {};
 
@@ -105,12 +95,53 @@ struct App {
 
     // Export
     char export_stem[256] = "annotations";
+
+    // ── Shape annotation (polygon draw mode) ──────────────────────────────────
+    bool               draw_mode_active  = false;
+    std::vector<ImVec2> draw_verts;        // placed vertices in image-space
+    bool               draw_closed       = false; // true once user closes the shape
+
+    // Distribution popup state (persists across open/close of the modal)
+    bool draw_dist_pending  = false; // triggers OpenPopup on the next frame
+    int  dist_perimeter_n   = 16;    // points distributed along the perimeter
+    int  dist_grid_spacing  = 30;    // pixel spacing for interior grid (closed only)
 };
 
-// Returns the user-assigned color for a class id (safe against empty/out-of-range)
-inline ImU32 class_color(const App& app, int id) {
-    if (app.classes.empty()) return DEFAULT_CLASS_COLORS[0];
-    return app.classes[(size_t)id % app.classes.size()].color;
+// ── Pixel sampling ────────────────────────────────────────────────────────────
+
+// Average RGBA pixels in a circular neighbourhood to get the dominant nearby color.
+// Radius is in image-space pixels (independent of zoom).
+static ImU32 sample_nearby_color(const ImageEntry& img, float px, float py, int radius = 7) {
+    if (img.pixels.empty()) return IM_COL32(200, 200, 200, 255);
+    int cx = (int)roundf(px);
+    int cy = (int)roundf(py);
+    long long sr = 0, sg = 0, sb = 0, count = 0;
+    int r2 = radius * radius;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int iy = cy + dy;
+        if (iy < 0 || iy >= img.h) continue;
+        for (int dx = -radius; dx <= radius; ++dx) {
+            if (dx * dx + dy * dy > r2) continue;
+            int ix = cx + dx;
+            if (ix < 0 || ix >= img.w) continue;
+            int idx = (iy * img.w + ix) * 4;
+            if (img.pixels[idx + 3] == 0) continue; // skip fully transparent
+            sr += img.pixels[idx + 0];
+            sg += img.pixels[idx + 1];
+            sb += img.pixels[idx + 2];
+            ++count;
+        }
+    }
+    if (count == 0) return IM_COL32(200, 200, 200, 255);
+    return IM_COL32((uint8_t)(sr / count),
+                   (uint8_t)(sg / count),
+                   (uint8_t)(sb / count), 255);
+}
+
+// Resample colors for all points in an entry (called after pixels are loaded).
+static void resample_point_colors(ImageEntry& entry) {
+    for (auto& pt : entry.pts)
+        pt.color = sample_nearby_color(entry, pt.x, pt.y);
 }
 
 // ── File Dialog Callback ──────────────────────────────────────────────────────
@@ -126,10 +157,13 @@ static void SDLCALL on_file_dialog(void* userdata, const char* const* list, int 
 
 // ── Image Utilities ───────────────────────────────────────────────────────────
 
-static SDL_Texture* load_texture(SDL_Renderer* ren, const char* path, int* w, int* h) {
+static SDL_Texture* load_texture(SDL_Renderer* ren, const char* path,
+                                  int* w, int* h, std::vector<uint8_t>& out_pixels) {
     int comp = 0;
     unsigned char* data = stbi_load(path, w, h, &comp, 4);
     if (!data) return nullptr;
+    // Keep a CPU-side copy for pixel sampling before handing to GPU
+    out_pixels.assign(data, data + (size_t)(*w) * (*h) * 4);
     SDL_Surface* surf = SDL_CreateSurfaceFrom(*w, *h, SDL_PIXELFORMAT_RGBA32, data, *w * 4);
     SDL_Texture* tex  = surf ? SDL_CreateTextureFromSurface(ren, surf) : nullptr;
     SDL_DestroySurface(surf);
@@ -155,11 +189,12 @@ static void add_image(App& app, const std::string& path_str) {
 
     ImageEntry entry;
     entry.path = p;
-    entry.tex  = load_texture(app.renderer, path_str.c_str(), &entry.w, &entry.h);
+    entry.tex  = load_texture(app.renderer, path_str.c_str(), &entry.w, &entry.h, entry.pixels);
     if (!entry.tex) { SDL_Log("Failed to load: %s", path_str.c_str()); return; }
 
-    // Restore any previously saved points from the CSV before adding to list
+    // Restore previously saved points from CSV, then resample their colors from pixels
     load_points_from_csv(app, entry);
+    resample_point_colors(entry);
 
     bool first = app.images.empty();
     app.images.push_back(std::move(entry));
@@ -254,7 +289,7 @@ static void export_csv(const App& app) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) { SDL_Log("Cannot write %s", path.c_str()); return; }
 
-    f << "file,width,height,x,y,class\n";
+    f << "file,width,height,x,y,class,r,g,b\n";
 
     for (const auto& row : kept_rows)
         f << row << '\n';
@@ -263,10 +298,15 @@ static void export_csv(const App& app) {
         for (const auto& pt : img.pts) {
             std::string cls = pt.class_id < (int)app.classes.size()
                 ? app.classes[pt.class_id].name : "unknown";
+            // Unpack sampled color
+            uint8_t r = (pt.color >>  0) & 0xFF;
+            uint8_t g = (pt.color >>  8) & 0xFF;
+            uint8_t b = (pt.color >> 16) & 0xFF;
             f << img.path.filename().string() << ','
               << img.w << ',' << img.h << ','
               << pt.x  << ',' << pt.y << ','
-              << cls   << '\n';
+              << cls   << ','
+              << (int)r << ',' << (int)g << ',' << (int)b << '\n';
         }
     }
 
@@ -288,7 +328,8 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
     while (std::getline(in, line)) {
         if (line.empty()) continue;
         auto fields = csv_split(line);
-        // expected: file, width, height, x, y, class  (6 fields)
+        // expected: file, width, height, x, y, class  (6 fields minimum)
+        // new format also has r,g,b (9 fields) — we ignore them here, colors are resampled
         if (fields.size() < 6) continue;
         if (fields[0] != target) continue;
 
@@ -298,7 +339,7 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
 
         const std::string& cls_name = fields[5];
 
-        // Find or register the class
+        // Find or register the class (no color — purely named)
         int cls_id = 0;
         bool found = false;
         for (int i = 0; i < (int)app.classes.size(); ++i) {
@@ -306,15 +347,203 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
         }
         if (!found) {
             cls_id = (int)app.classes.size();
-            ImU32 col = DEFAULT_CLASS_COLORS[cls_id % NUM_CLASS_COLORS];
-            app.classes.push_back({cls_name, col});
+            app.classes.push_back({cls_name, true});
         }
 
+        // color is IM_COL32 default — will be replaced by resample_point_colors()
         entry.pts.push_back({ x, y, cls_id });
     }
 
     if (!entry.pts.empty())
         SDL_Log("Loaded %d point(s) from CSV for %s", (int)entry.pts.size(), target.c_str());
+}
+
+// ── Geometry helpers ──────────────────────────────────────────────────────────
+
+// Ray-casting point-in-polygon (image-space)
+static bool point_in_polygon(const std::vector<ImVec2>& poly, float px, float py) {
+    int n = (int)poly.size();
+    bool inside = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        float xi = poly[i].x, yi = poly[i].y;
+        float xj = poly[j].x, yj = poly[j].y;
+        if (((yi > py) != (yj > py)) &&
+            (px < (xj - xi) * (py - yi) / (yj - yi) + xi))
+            inside = !inside;
+    }
+    return inside;
+}
+
+// Distribute n evenly-spaced points along a polyline / closed polygon perimeter
+static std::vector<ImVec2> distribute_perimeter(
+        const std::vector<ImVec2>& verts, int n, bool closed) {
+    std::vector<ImVec2> out;
+    int m = (int)verts.size();
+    if (m < 2 || n <= 0) return out;
+
+    int edge_count = closed ? m : m - 1;
+
+    // Build cumulative arc-length table
+    std::vector<float> arc(edge_count + 1, 0.0f);
+    for (int i = 0; i < edge_count; ++i) {
+        const ImVec2& a = verts[i];
+        const ImVec2& b = verts[(i + 1) % m];
+        arc[i + 1] = arc[i] + std::hypotf(b.x - a.x, b.y - a.y);
+    }
+    float total = arc.back();
+    if (total < 1e-5f) return out;
+
+    float step = total / (float)n;
+    for (int k = 0; k < n; ++k) {
+        float t = k * step;
+        // Binary search for the segment containing t
+        int lo = 0, hi = edge_count - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (arc[mid + 1] < t) lo = mid + 1; else hi = mid;
+        }
+        float seg = arc[lo + 1] - arc[lo];
+        float alpha = (seg > 1e-7f) ? (t - arc[lo]) / seg : 0.0f;
+        const ImVec2& a = verts[lo];
+        const ImVec2& b = verts[(lo + 1) % m];
+        out.push_back({ a.x + alpha * (b.x - a.x),
+                        a.y + alpha * (b.y - a.y) });
+    }
+    return out;
+}
+
+// Fill the interior of a closed polygon with a regular grid
+static std::vector<ImVec2> grid_infill_polygon(
+        const std::vector<ImVec2>& poly, float spacing) {
+    std::vector<ImVec2> out;
+    if ((int)poly.size() < 3 || spacing < 1.0f) return out;
+
+    float minx = poly[0].x, maxx = poly[0].x;
+    float miny = poly[0].y, maxy = poly[0].y;
+    for (const auto& v : poly) {
+        minx = std::min(minx, v.x); maxx = std::max(maxx, v.x);
+        miny = std::min(miny, v.y); maxy = std::max(maxy, v.y);
+    }
+    // Center the grid inside the bounding box
+    float offx = fmodf(maxx - minx, spacing) * 0.5f;
+    float offy = fmodf(maxy - miny, spacing) * 0.5f;
+    for (float y = miny + offy; y <= maxy; y += spacing)
+        for (float x = minx + offx; x <= maxx; x += spacing)
+            if (point_in_polygon(poly, x, y))
+                out.push_back({ x, y });
+    return out;
+}
+
+// Generate and commit all distribution points into the current image
+static void commit_drawn_shape(App& app) {
+    if (app.cur < 0 || app.images.empty() || app.draw_verts.size() < 2) return;
+
+    auto& img = app.images[app.cur];
+    const auto& verts = app.draw_verts;
+
+    // Perimeter points — always generated
+    for (const auto& p : distribute_perimeter(verts, app.dist_perimeter_n, app.draw_closed)) {
+        ImU32 col = sample_nearby_color(img, p.x, p.y);
+        img.pts.push_back({ p.x, p.y, app.active_cls, col });
+    }
+
+    // Grid infill — closed shapes only
+    if (app.draw_closed && app.dist_grid_spacing > 0) {
+        for (const auto& p : grid_infill_polygon(verts, (float)app.dist_grid_spacing)) {
+            ImU32 col = sample_nearby_color(img, p.x, p.y);
+            img.pts.push_back({ p.x, p.y, app.active_cls, col });
+        }
+    }
+
+    app.draw_verts.clear();
+    app.draw_mode_active = false;
+    app.draw_closed      = false;
+    app.selected_pt      = -1;
+}
+
+// ── Distribution modal ────────────────────────────────────────────────────────
+// Called every frame from the main loop.  Uses ImGui's popup system so it
+// floats above all panels regardless of which window opened it.
+
+static void draw_distribution_popup(App& app) {
+    // Trigger open exactly once per draw sequence
+    if (app.draw_dist_pending) {
+        ImGui::OpenPopup("Distribute Points##modal");
+        app.draw_dist_pending = false;
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(310.0f, 0.0f), ImGuiCond_Always);
+    if (!ImGui::BeginPopupModal("Distribute Points##modal", nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+
+    // Shape summary
+    ImGui::TextDisabled("%d vertices  ·  %s",
+        (int)app.draw_verts.size(),
+        app.draw_closed ? "closed polygon" : "open polyline");
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // ── Perimeter ──────────────────────────────────────────────────────────
+    ImGui::Text("Perimeter points");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderInt("##perim", &app.dist_perimeter_n, 2, 256);
+    ImGui::SameLine(); // SameLine only used to show the InputInt inline
+    // also allow direct typing
+    ImGui::SetNextItemWidth(56.0f);
+    // (slider already committed, just show the value as read-only text)
+
+    // ── Grid infill (closed only) ───────────────────────────────────────────
+    int infill_count = 0;
+    if (app.draw_closed) {
+        ImGui::Spacing();
+        ImGui::Text("Grid spacing  (px)");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderInt("##grid", &app.dist_grid_spacing, 4, 300);
+
+        // Live preview: recompute infill count as the slider moves
+        if (!app.draw_verts.empty() && app.dist_grid_spacing > 0)
+            infill_count = (int)grid_infill_polygon(
+                app.draw_verts, (float)app.dist_grid_spacing).size();
+    }
+
+    // Summary line
+    ImGui::Spacing();
+    if (app.draw_closed)
+        ImGui::TextDisabled("→  %d perimeter  +  %d infill  =  %d points total",
+            app.dist_perimeter_n, infill_count,
+            app.dist_perimeter_n + infill_count);
+    else
+        ImGui::TextDisabled("→  %d points along path", app.dist_perimeter_n);
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    float hw = (ImGui::GetContentRegionAvail().x
+                - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+
+    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 110,  60, 255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 60, 150,  85, 255));
+    if (ImGui::Button("Apply", ImVec2(hw, 0))) {
+        commit_drawn_shape(app);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::PopStyleColor(2);
+
+    ImGui::SameLine();
+
+    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110,  40,  40, 255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160,  60,  60, 255));
+    if (ImGui::Button("Cancel", ImVec2(-1, 0))) {
+        app.draw_verts.clear();
+        app.draw_mode_active = false;
+        app.draw_closed      = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::PopStyleColor(2);
+
+    ImGui::EndPopup();
 }
 
 // ── Panel: Image List ─────────────────────────────────────────────────────────
@@ -415,12 +644,12 @@ static void draw_panel_annotations(App& app) {
 
     // Per-frame layout constants — compute once so every row is identical
     const ImGuiStyle& sty  = ImGui::GetStyle();
-    // color-edit widget is 14px wide (matches the old dot); then spacing; then name; then optional ×
-    const float color_w    = 14.0f + sty.ItemSpacing.x;
+    // eye-toggle button is 14px wide (same slot that color picker used); keeps layout unchanged
+    const float eye_w      = 14.0f + sty.ItemSpacing.x;
     const float del_w      = 18.0f + sty.ItemSpacing.x;
     const bool  show_del   = app.classes.size() > 1;
     const float sel_w      = ImGui::GetContentRegionAvail().x
-                             - color_w
+                             - eye_w
                              - (show_del ? del_w : 0.0f);
 
     // Persistent inline-rename state (UI-only, static is fine here)
@@ -430,19 +659,24 @@ static void draw_panel_annotations(App& app) {
 
     for (int i = 0; i < (int)app.classes.size(); ++i) {
         ImGui::PushID(i);
+        auto& cls = app.classes[i];
 
-        // ── Color picker square ───────────────────────────────────────────
-        // ColorEdit4 with NoInputs shows only the colored square; clicking it
-        // opens ImGui's built-in color picker popup — exactly what we want.
-        ImVec4 cv = ImGui::ColorConvertU32ToFloat4(app.classes[i].color);
-        ImGui::SetNextItemWidth(14.0f);
-        if (ImGui::ColorEdit4("##cls_color", &cv.x,
-                ImGuiColorEditFlags_NoInputs  |
-                ImGuiColorEditFlags_NoLabel   |
-                ImGuiColorEditFlags_NoAlpha   |
-                ImGuiColorEditFlags_NoBorder)) {
-            app.classes[i].color = ImGui::ColorConvertFloat4ToU32(cv);
+        // ── Visibility toggle (eye) ───────────────────────────────────────
+        // Green "●" = visible, dim "○" = hidden — 14px slot
+        if (cls.visible) {
+            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 50, 180,  50, 220));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 80, 220,  80, 255));
+            ImGui::PushStyleColor(ImGuiCol_Text,          IM_COL32(220, 255, 220, 255));
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 55,  55,  60, 200));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 80,  80,  88, 255));
+            ImGui::PushStyleColor(ImGuiCol_Text,          IM_COL32(120, 120, 130, 255));
         }
+        if (ImGui::SmallButton(cls.visible ? "v" : "-"))
+            cls.visible = !cls.visible;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(cls.visible ? "Click to hide points" : "Click to show points");
+        ImGui::PopStyleColor(3);
         ImGui::SameLine();
 
         if (editing_cls == i) {
@@ -469,20 +703,28 @@ static void draw_panel_annotations(App& app) {
         } else {
             // ── Normal selectable row ─────────────────────────────────────
             bool active = (i == app.active_cls);
-            if (active) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 220, 80, 255));
+            // Push exactly one text color override: dim if hidden, highlight if active
+            int pushed_colors = 0;
+            if (!cls.visible) {
+                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(120, 120, 130, 255));
+                pushed_colors = 1;
+            } else if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 220, 80, 255));
+                pushed_colors = 1;
+            }
 
-            if (ImGui::Selectable(app.classes[i].name.c_str(), active,
+            if (ImGui::Selectable(cls.name.c_str(), active,
                                   ImGuiSelectableFlags_None, ImVec2(sel_w, 0)))
                 app.active_cls = i;
 
-            if (active) ImGui::PopStyleColor();
+            if (pushed_colors) ImGui::PopStyleColor();
 
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Double-click to rename");
 
             if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 editing_cls = i;
-                strncpy(edit_buf, app.classes[i].name.c_str(), sizeof(edit_buf) - 1);
+                strncpy(edit_buf, cls.name.c_str(), sizeof(edit_buf) - 1);
                 edit_buf[sizeof(edit_buf) - 1] = '\0';
                 focus_edit = true;
             }
@@ -533,13 +775,50 @@ static void draw_panel_annotations(App& app) {
             bool dup = false;
             for (const auto& c : app.classes) if (c.name == name) { dup = true; break; }
             if (!dup) {
-                ImU32 col = DEFAULT_CLASS_COLORS[app.classes.size() % NUM_CLASS_COLORS];
-                app.classes.push_back({name, col});
+                app.classes.push_back({name, true});
                 app.active_cls = (int)app.classes.size() - 1;
             }
         }
         app.cls_buf[0] = '\0';
         focus_add = true;
+    }
+
+    // ── Shape Annotation ──────────────────────────────────────────────────────
+    ImGui::Spacing();
+    ImGui::SeparatorText("Shape Annotation");
+
+    if (app.draw_mode_active) {
+        // Active: show live status and cancel
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
+            "Drawing  (%d vert%s)",
+            (int)app.draw_verts.size(),
+            app.draw_verts.size() == 1 ? "ex" : "ices");
+        ImGui::TextDisabled("Click canvas to place vertices");
+        if (app.draw_verts.size() >= 3)
+            ImGui::TextDisabled("Click 1st vertex to close shape");
+        ImGui::TextDisabled("Enter = open path  |  Esc = cancel");
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 40, 40, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160, 60, 60, 255));
+        if (ImGui::Button("Cancel Draw", ImVec2(-1, 0))) {
+            app.draw_verts.clear();
+            app.draw_mode_active = false;
+            app.draw_closed      = false;
+        }
+        ImGui::PopStyleColor(2);
+    } else {
+        bool no_image = (app.cur < 0 || app.images.empty());
+        if (no_image) ImGui::BeginDisabled();
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(55, 85, 145, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(75, 115, 185, 255));
+        if (ImGui::Button("Draw Polygon", ImVec2(-1, 0))) {
+            app.draw_mode_active = true;
+            app.draw_verts.clear();
+            app.draw_closed = false;
+        }
+        ImGui::PopStyleColor(2);
+        if (no_image) ImGui::EndDisabled();
+        ImGui::TextDisabled("Place shape, then distribute\npoints along its perimeter / fill");
     }
 
     // ── Points for current image ──────────────────────────────────────────────
@@ -579,7 +858,13 @@ static void draw_panel_annotations(App& app) {
         auto& pt = img.pts[i];
         ImGui::PushID(i);
 
-        ImVec4 cv = ImGui::ColorConvertU32ToFloat4(class_color(app, pt.class_id));
+        bool cls_hidden = (pt.class_id < (int)app.classes.size())
+                          && !app.classes[pt.class_id].visible;
+
+        // Dim the entire row if this point's class is hidden
+        if (cls_hidden) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.35f);
+
+        ImVec4 cv = ImGui::ColorConvertU32ToFloat4(pt.color);
         ImGui::ColorButton("##c", cv, ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12));
         ImGui::SameLine();
 
@@ -593,16 +878,16 @@ static void draw_panel_annotations(App& app) {
         if (ImGui::Selectable(label, sel))
             app.selected_pt = sel ? -1 : i;
 
+        if (cls_hidden) ImGui::PopStyleVar();
+
         // Right-click context: reassign class or delete
         if (ImGui::BeginPopupContextItem("pt_ctx")) {
             ImGui::TextDisabled("Point #%d", i + 1);
             ImGui::Separator();
             for (int c = 0; c < (int)app.classes.size(); ++c) {
-                ImVec4 cc = ImGui::ColorConvertU32ToFloat4(class_color(app, c));
-                ImGui::PushStyleColor(ImGuiCol_Text, cc);
+                // No color tint — classes no longer have colors
                 if (ImGui::MenuItem(app.classes[c].name.c_str(), nullptr, pt.class_id == c))
                     pt.class_id = c;
-                ImGui::PopStyleColor();
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Delete")) {
@@ -691,8 +976,14 @@ static void draw_canvas(App& app) {
         // ── Draw annotated points ──────────────────────────────────────────
         for (int i = 0; i < (int)img.pts.size(); ++i) {
             const auto& pt   = img.pts[i];
+
+            // Skip points whose class is hidden
+            bool cls_hidden = (pt.class_id < (int)app.classes.size())
+                              && !app.classes[pt.class_id].visible;
+            if (cls_hidden) continue;
+
             ImVec2      sp   = img_to_screen(app, pt.x, pt.y);
-            ImU32       col  = class_color(app, pt.class_id);
+            ImU32       col  = pt.color;
             bool        sel  = (i == app.selected_pt);
             bool        hov  = (i == app.hovered_pt);
             float       rad  = sel ? 7.0f : 5.0f;
@@ -724,20 +1015,71 @@ static void draw_canvas(App& app) {
             }
         }
 
+        // ── In-progress polygon overlay ────────────────────────────────────
+        if (app.draw_mode_active && !app.draw_verts.empty()) {
+            const ImU32 LINE_COL  = IM_COL32(255, 220, 60, 210);
+            const ImU32 VERT_COL  = IM_COL32(255, 220, 60, 255);
+            const ImU32 CLOSE_COL = IM_COL32(100, 255, 120, 255); // green = snap target
+            const ImU32 FILL_COL  = IM_COL32(255, 220, 60,  28);  // very faint fill preview
+
+            int nv = (int)app.draw_verts.size();
+
+            // Faint filled interior preview (closed polygon with 3+ verts)
+            if (nv >= 3) {
+                std::vector<ImVec2> screen_verts(nv);
+                for (int i = 0; i < nv; ++i)
+                    screen_verts[i] = img_to_screen(app, app.draw_verts[i].x, app.draw_verts[i].y);
+                dl->AddConvexPolyFilled(screen_verts.data(), nv, FILL_COL);
+            }
+
+            // Edges between placed vertices
+            for (int i = 0; i + 1 < nv; ++i) {
+                ImVec2 a = img_to_screen(app, app.draw_verts[i].x,     app.draw_verts[i].y);
+                ImVec2 b = img_to_screen(app, app.draw_verts[i + 1].x, app.draw_verts[i + 1].y);
+                dl->AddLine(a, b, LINE_COL, 1.5f);
+            }
+
+            // Rubber-band: last vertex → current mouse position
+            if (app.cursor_in_canvas) {
+                ImVec2 last = img_to_screen(app, app.draw_verts.back().x, app.draw_verts.back().y);
+                ImVec2 cur  = ImGui::GetMousePos();
+                dl->AddLine(last, cur, IM_COL32(255, 220, 60, 90), 1.2f);
+                // Close preview: also draw from cursor back to first vertex if 2+ verts
+                if (nv >= 2) {
+                    ImVec2 first = img_to_screen(app, app.draw_verts[0].x, app.draw_verts[0].y);
+                    dl->AddLine(cur, first, IM_COL32(100, 255, 120, 55), 1.0f);
+                }
+            }
+
+            // Vertex dots
+            for (int i = 0; i < nv; ++i) {
+                ImVec2 sp = img_to_screen(app, app.draw_verts[i].x, app.draw_verts[i].y);
+                // First vertex: green when >=3 verts (snap target to close)
+                bool is_close_target = (i == 0 && nv >= 3);
+                ImU32 vc = is_close_target ? CLOSE_COL : VERT_COL;
+                float radius = is_close_target ? 6.0f : 4.5f;
+                dl->AddCircleFilled(sp, radius + 2.0f, IM_COL32(0, 0, 0, 150));
+                dl->AddCircleFilled(sp, radius, vc);
+                if (is_close_target)
+                    dl->AddCircle(sp, radius + 4.0f, IM_COL32(100, 255, 120, 160), 0, 1.5f);
+            }
+        }
+
         dl->PopClipRect();
 
         // ── Crosshair cursor + preview dot ────────────────────────────────
         if (app.cursor_in_canvas && app.hovered_pt < 0) {
             ImVec2 mp  = ImGui::GetMousePos();
-            ImU32  col = class_color(app, app.active_cls);
+            // Sample the pixel color the next point would receive
+            ImU32 col = sample_nearby_color(img, app.img_cursor_x, app.img_cursor_y);
             // Full-width / full-height lines (thin, subtle)
             dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
                         IM_COL32(255,255,255,30), 1.0f);
             dl->AddLine({ mp.x, app.canvas_pos.y }, { mp.x, cBR.y },
                         IM_COL32(255,255,255,30), 1.0f);
-            // Preview dot at active class color
+            // Preview dot showing actual sampled color
+            dl->AddCircleFilled(mp, 5.5f, IM_COL32(0,0,0,180));
             dl->AddCircleFilled(mp, 4.5f, col);
-            dl->AddCircle(mp, 4.5f, IM_COL32(0,0,0,180), 0, 1.2f);
         }
 
     } else {
@@ -747,6 +1089,18 @@ static void draw_canvas(App& app) {
         dl->AddText({ app.canvas_pos.x + (app.canvas_size.x - ts.x) * 0.5f,
                       app.canvas_pos.y + (app.canvas_size.y - ts.y) * 0.5f },
                     IM_COL32(100, 100, 110, 255), msg);
+    }
+
+    // Draw-mode canvas border + corner label (drawn outside clip so always visible)
+    if (app.draw_mode_active) {
+        dl->AddRect(app.canvas_pos, cBR, IM_COL32(255, 220, 60, 180), 0, 0, 2.5f);
+        const char* lbl = "  DRAW MODE  ";
+        ImVec2 ls = ImGui::CalcTextSize(lbl);
+        ImVec2 lp = { app.canvas_pos.x + 6.0f, app.canvas_pos.y + 6.0f };
+        dl->AddRectFilled({ lp.x - 2, lp.y - 1 },
+                          { lp.x + ls.x + 2, lp.y + ls.y + 1 },
+                          IM_COL32(0, 0, 0, 160), 3.0f);
+        dl->AddText(lp, IM_COL32(255, 220, 60, 255), lbl);
     }
 
     // ── Input: InvisibleButton covers the canvas ───────────────────────────
@@ -805,30 +1159,59 @@ static void draw_canvas(App& app) {
         const auto& img = app.images[app.cur];
         float best = HOVER_RADIUS_PX;
         for (int i = 0; i < (int)img.pts.size(); ++i) {
+            // Can't hover points that aren't visible
+            if (img.pts[i].class_id < (int)app.classes.size() &&
+                !app.classes[img.pts[i].class_id].visible) continue;
             ImVec2 sp = img_to_screen(app, img.pts[i].x, img.pts[i].y);
             float  d  = std::hypotf(mouse.x - sp.x, mouse.y - sp.y);
             if (d < best) { best = d; app.hovered_pt = i; }
         }
     }
 
-    // Left-click: add or select
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning && has_image) {
-        if (app.hovered_pt >= 0) {
-            // Toggle select
-            app.selected_pt = (app.selected_pt == app.hovered_pt) ? -1 : app.hovered_pt;
-        } else {
-            // Add point (clamped to image bounds)
-            const auto& img = app.images[app.cur];
-            float ix = std::clamp(img_mp.x, 0.0f, (float)img.w);
-            float iy = std::clamp(img_mp.y, 0.0f, (float)img.h);
-            app.images[app.cur].pts.push_back({ ix, iy, app.active_cls });
-            app.selected_pt = (int)app.images[app.cur].pts.size() - 1;
+    // ── Left-click ────────────────────────────────────────────────────────────
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning) {
+        if (app.draw_mode_active && has_image) {
+            // In draw mode: check if clicking near the first vertex to close
+            bool did_close = false;
+            if ((int)app.draw_verts.size() >= 3) {
+                ImVec2 first_sp = img_to_screen(app, app.draw_verts[0].x, app.draw_verts[0].y);
+                if (std::hypotf(mouse.x - first_sp.x, mouse.y - first_sp.y) < HOVER_RADIUS_PX * 1.5f) {
+                    app.draw_closed       = true;
+                    app.draw_dist_pending = true;
+                    did_close = true;
+                }
+            }
+            if (!did_close) {
+                // Add a new vertex (clamped to image)
+                const auto& img = app.images[app.cur];
+                app.draw_verts.push_back({
+                    std::clamp(img_mp.x, 0.0f, (float)img.w),
+                    std::clamp(img_mp.y, 0.0f, (float)img.h)
+                });
+            }
+        } else if (has_image) {
+            // Normal annotation mode
+            if (app.hovered_pt >= 0) {
+                app.selected_pt = (app.selected_pt == app.hovered_pt) ? -1 : app.hovered_pt;
+            } else {
+                auto& cur_img = app.images[app.cur];
+                float ix = std::clamp(img_mp.x, 0.0f, (float)cur_img.w);
+                float iy = std::clamp(img_mp.y, 0.0f, (float)cur_img.h);
+                // Sample the dominant nearby color from raw pixels at placement time
+                ImU32 col = sample_nearby_color(cur_img, ix, iy);
+                cur_img.pts.push_back({ ix, iy, app.active_cls, col });
+                app.selected_pt = (int)cur_img.pts.size() - 1;
+            }
         }
     }
 
-    // Right-click: delete hovered point
+    // ── Right-click ───────────────────────────────────────────────────────────
     if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !app.is_panning) {
-        if (app.hovered_pt >= 0 && has_image) {
+        if (app.draw_mode_active) {
+            // Undo last placed vertex
+            if (!app.draw_verts.empty())
+                app.draw_verts.pop_back();
+        } else if (app.hovered_pt >= 0 && has_image) {
             app.images[app.cur].pts.erase(
                 app.images[app.cur].pts.begin() + app.hovered_pt);
             app.hovered_pt  = -1;
@@ -838,37 +1221,50 @@ static void draw_canvas(App& app) {
 
     // Keyboard shortcuts (skip if typing in any text box)
     if (!io_wants_text) {
-        // F → fit image
-        if (ImGui::IsKeyPressed(ImGuiKey_F)) fit_image(app);
-
-        // Delete / Backspace → remove selected point
-        if ((ImGui::IsKeyPressed(ImGuiKey_Delete) ||
-             ImGui::IsKeyPressed(ImGuiKey_Backspace)) &&
-             app.selected_pt >= 0 && has_image) {
-            auto& pts = app.images[app.cur].pts;
-            if (app.selected_pt < (int)pts.size()) {
-                pts.erase(pts.begin() + app.selected_pt);
-                app.selected_pt = -1;
+        if (app.draw_mode_active) {
+            // ── Draw mode keys ────────────────────────────────────────────
+            // Enter → finalize as open polyline
+            if (ImGui::IsKeyPressed(ImGuiKey_Enter) && (int)app.draw_verts.size() >= 2) {
+                app.draw_closed       = false;
+                app.draw_dist_pending = true;
             }
-        }
+            // Z → undo last vertex
+            if (ImGui::IsKeyPressed(ImGuiKey_Z) && !app.draw_verts.empty())
+                app.draw_verts.pop_back();
+        } else {
+            // ── Normal mode keys ──────────────────────────────────────────
+            // F → fit image
+            if (ImGui::IsKeyPressed(ImGuiKey_F)) fit_image(app);
 
-        // ← / → → navigate images
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && app.cur > 0) {
-            app.cur--;
-            app.selected_pt = -1;
-            app.pending_fit  = true;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) &&
-            app.cur < (int)app.images.size() - 1) {
-            app.cur++;
-            app.selected_pt = -1;
-            app.pending_fit  = true;
-        }
+            // Delete / Backspace → remove selected point
+            if ((ImGui::IsKeyPressed(ImGuiKey_Delete) ||
+                 ImGui::IsKeyPressed(ImGuiKey_Backspace)) &&
+                 app.selected_pt >= 0 && has_image) {
+                auto& pts = app.images[app.cur].pts;
+                if (app.selected_pt < (int)pts.size()) {
+                    pts.erase(pts.begin() + app.selected_pt);
+                    app.selected_pt = -1;
+                }
+            }
 
-        // Number keys 1-8 → switch active class
-        for (int k = 0; k < std::min((int)app.classes.size(), 8); ++k) {
-            if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k)))
-                app.active_cls = k;
+            // ← / → → navigate images
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && app.cur > 0) {
+                app.cur--;
+                app.selected_pt = -1;
+                app.pending_fit  = true;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) &&
+                app.cur < (int)app.images.size() - 1) {
+                app.cur++;
+                app.selected_pt = -1;
+                app.pending_fit  = true;
+            }
+
+            // Number keys 1-8 → switch active class
+            for (int k = 0; k < std::min((int)app.classes.size(), 8); ++k) {
+                if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k)))
+                    app.active_cls = k;
+            }
         }
     }
 
@@ -981,48 +1377,83 @@ int main(int argc, char* argv[]) {
         add_image(app, argv[i]);
 
     // ── Main Loop ─────────────────────────────────────────────────────────────
+    // Use SDL_WaitEventTimeout so the thread blocks when idle instead of
+    // spinning at thousands of fps.  Two render cadences:
+    //   • Continuous  (≤16 ms)  — cursor hovering canvas (live color preview),
+    //                             draw mode rubber-band, active pan.
+    //   • Idle        (200 ms)  — everything else; re-render only on events.
+    bool needs_redraw = true;   // always draw the very first frame
+
     while (app.running) {
+        // ── Determine whether we need continuous updates this iteration ──────
+        bool continuous = app.cursor_in_canvas   // live color preview under cursor
+                       || app.draw_mode_active   // rubber-band polygon line
+                       || app.is_panning;        // smooth pan feedback
+        int wait_ms = continuous ? 16 : 200;
+
+        // ── Wait for the next event (or timeout) ─────────────────────────────
         SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
-            ImGui_ImplSDL3_ProcessEvent(&ev);
-            switch (ev.type) {
-            case SDL_EVENT_QUIT:
-                app.running = false;
-                break;
-            case SDL_EVENT_KEY_DOWN:
-                if (ev.key.key == SDLK_ESCAPE)
+        bool got_event = SDL_WaitEventTimeout(&ev, wait_ms);
+
+        if (got_event) {
+            // Drain all pending events in one batch before rendering
+            do {
+                ImGui_ImplSDL3_ProcessEvent(&ev);
+                switch (ev.type) {
+                case SDL_EVENT_QUIT:
                     app.running = false;
-                break;
-            case SDL_EVENT_DROP_FILE:
-                if (ev.drop.data)
-                    add_image(app, ev.drop.data);
-                break;
+                    break;
+                case SDL_EVENT_KEY_DOWN:
+                    if (ev.key.key == SDLK_ESCAPE) {
+                        if (app.draw_mode_active) {
+                            app.draw_verts.clear();
+                            app.draw_mode_active = false;
+                            app.draw_closed      = false;
+                        } else {
+                            app.running = false;
+                        }
+                    }
+                    break;
+                case SDL_EVENT_DROP_FILE:
+                    if (ev.drop.data)
+                        add_image(app, ev.drop.data);
+                    break;
+                }
+            } while (SDL_PollEvent(&ev));
+            needs_redraw = true;
+        } else {
+            // Timeout: only re-render if we're in a "continuous" mode
+            if (continuous) needs_redraw = true;
+        }
+
+        // ── Flush files received from the file-dialog callback ───────────────
+        {
+            std::lock_guard<std::mutex> lk(app.dialog_mtx);
+            if (!app.pending_files.empty()) {
+                for (const auto& p : app.pending_files)
+                    add_image(app, p);
+                app.pending_files.clear();
+                needs_redraw = true;
             }
         }
 
-        // Flush files received from the file dialog callback
-        {
-            std::lock_guard<std::mutex> lk(app.dialog_mtx);
-            for (const auto& p : app.pending_files)
-                add_image(app, p);
-            app.pending_files.clear();
-        }
+        if (!needs_redraw) continue;   // nothing changed — skip the frame entirely
+        needs_redraw = false;
 
-        // ImGui frame
+        // ── Build and render the ImGui frame ─────────────────────────────────
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
-        // Full-viewport dockspace
         ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(),
             ImGuiDockNodeFlags_PassthruCentralNode);
 
         draw_panel_images(app);
         draw_panel_annotations(app);
         draw_canvas(app);
+        draw_distribution_popup(app);
         draw_statusbar(app);
 
-        // Render
         ImGui::Render();
         SDL_SetRenderDrawColor(app.renderer, 18, 18, 20, 255);
         SDL_RenderClear(app.renderer);
