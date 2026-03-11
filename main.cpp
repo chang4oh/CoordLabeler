@@ -48,6 +48,8 @@ struct ImageEntry {
     SDL_Texture*            tex    = nullptr;
     std::vector<uint8_t>    pixels; // raw RGBA, row-major, always kept for sampling
     std::vector<AnnotPoint> pts;
+    // Freehand draw marks — visible only while draw mode is active, never exported
+    std::vector<std::vector<ImVec2>> draw_strokes;
 };
 
 struct App {
@@ -96,12 +98,12 @@ struct App {
     // Export
     char export_stem[256] = "annotations";
 
-    // ── Shape annotation (polygon draw mode) ──────────────────────────────────
-    bool               draw_mode_active  = false;
-    std::vector<ImVec2> draw_verts;        // placed vertices in image-space
-    bool               draw_closed       = false; // true once user closes the shape
-    bool draw_dist_pending  = false; // triggers OpenPopup on the next frame
-    int  dist_perimeter_n   = 64;   // N points along the perimeter
+    // ── Freehand draw mode ────────────────────────────────────────────────────
+    // Strokes are stored per-image (ImageEntry::draw_strokes).
+    // They are visible on the canvas only while draw_mode_active is true.
+    bool draw_mode_active = false;
+    bool draw_is_drawing  = false;  // LMB currently held and painting a stroke
+    int  dist_perimeter_n = 64;     // N points to distribute across all strokes on Apply
 
     // Filesystem — CSV is anchored to launch directory unless stem is absolute
     std::string base_path;  // executable directory — CSV always written here
@@ -380,120 +382,62 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
         SDL_Log("Loaded %d point(s) from CSV for %s", (int)entry.pts.size(), target.c_str());
 }
 
-// ── Geometry helpers ──────────────────────────────────────────────────────────
+// ── Stroke commit ─────────────────────────────────────────────────────────────
+// Arc-length distribute N points across ALL freehand strokes for the current image.
+// Points are placed exactly on the stroke path, color sampled per-point.
+// Strokes are cleared after commit.
+static void commit_draw_strokes(App& app) {
+    if (app.cur < 0 || app.images.empty()) return;
+    auto& img = app.images[app.cur];
+    if (img.draw_strokes.empty()) return;
 
-// Distribute n evenly-spaced points along a polyline / closed polygon perimeter
-static std::vector<ImVec2> distribute_perimeter(
-        const std::vector<ImVec2>& verts, int n, bool closed) {
-    std::vector<ImVec2> out;
-    int m = (int)verts.size();
-    if (m < 2 || n <= 0) return out;
+    // Build a flat list of directed segments with cumulative arc-length offsets
+    struct Seg { ImVec2 a, b; float arc_start; };
+    std::vector<Seg> segs;
+    float total_len = 0.0f;
 
-    int edge_count = closed ? m : m - 1;
-
-    // Build cumulative arc-length table
-    std::vector<float> arc(edge_count + 1, 0.0f);
-    for (int i = 0; i < edge_count; ++i) {
-        const ImVec2& a = verts[i];
-        const ImVec2& b = verts[(i + 1) % m];
-        arc[i + 1] = arc[i] + std::hypotf(b.x - a.x, b.y - a.y);
+    for (const auto& stroke : img.draw_strokes) {
+        for (int i = 0; i + 1 < (int)stroke.size(); ++i) {
+            float len = std::hypotf(stroke[i+1].x - stroke[i].x,
+                                    stroke[i+1].y - stroke[i].y);
+            if (len < 0.1f) continue;
+            segs.push_back({ stroke[i], stroke[i+1], total_len });
+            total_len += len;
+        }
     }
-    float total = arc.back();
-    if (total < 1e-5f) return out;
 
-    float step = total / (float)n;
+    if (segs.empty() || total_len < 1.0f) {
+        img.draw_strokes.clear();
+        return;
+    }
+
+    int n = std::max(1, app.dist_perimeter_n);
+    float step = total_len / (float)n;
+
     for (int k = 0; k < n; ++k) {
         float t = k * step;
-        // Binary search for the segment containing t
-        int lo = 0, hi = edge_count - 1;
+        // Binary search: find segment whose arc_start <= t < arc_start + seg_len
+        int lo = 0, hi = (int)segs.size() - 1;
         while (lo < hi) {
-            int mid = (lo + hi) / 2;
-            if (arc[mid + 1] < t) lo = mid + 1; else hi = mid;
+            int mid = (lo + hi + 1) / 2;
+            if (segs[mid].arc_start <= t) lo = mid; else hi = mid - 1;
         }
-        float seg = arc[lo + 1] - arc[lo];
-        float alpha = (seg > 1e-7f) ? (t - arc[lo]) / seg : 0.0f;
-        const ImVec2& a = verts[lo];
-        const ImVec2& b = verts[(lo + 1) % m];
-        out.push_back({ a.x + alpha * (b.x - a.x),
-                        a.y + alpha * (b.y - a.y) });
+        float seg_len = std::hypotf(segs[lo].b.x - segs[lo].a.x,
+                                    segs[lo].b.y - segs[lo].a.y);
+        float alpha = (seg_len > 1e-7f) ? (t - segs[lo].arc_start) / seg_len : 0.0f;
+        alpha = std::clamp(alpha, 0.0f, 1.0f);
+        float px = segs[lo].a.x + alpha * (segs[lo].b.x - segs[lo].a.x);
+        float py = segs[lo].a.y + alpha * (segs[lo].b.y - segs[lo].a.y);
+        ImU32 col = sample_nearby_color(img, px, py);
+        img.pts.push_back({ px, py, app.active_cls, col });
     }
-    return out;
+
+    img.draw_strokes.clear();
+    app.selected_pt = -1;
+    SDL_Log("Committed %d stroke point(s) → %d annotation point(s)", n, (int)img.pts.size());
 }
 
-// Generate and commit all distribution points into the current image
-static void commit_drawn_shape(App& app) {
-    if (app.cur < 0 || app.images.empty() || app.draw_verts.size() < 2) return;
 
-    auto& img = app.images[app.cur];
-    const auto& verts = app.draw_verts;
-
-    // Perimeter points — arc-length distributed along the outline
-    for (const auto& p : distribute_perimeter(verts, app.dist_perimeter_n, app.draw_closed)) {
-        ImU32 col = sample_nearby_color(img, p.x, p.y);  // exact pixel color
-        img.pts.push_back({ p.x, p.y, app.active_cls, col });
-    }
-
-    app.draw_verts.clear();
-    app.draw_mode_active = false;
-    app.draw_closed      = false;
-    app.selected_pt      = -1;
-}
-
-// ── Distribution modal ────────────────────────────────────────────────────────
-// Called every frame from the main loop.  Uses ImGui's popup system so it
-// floats above all panels regardless of which window opened it.
-
-static void draw_distribution_popup(App& app) {
-    if (app.draw_dist_pending) {
-        ImGui::OpenPopup("Distribute Points##modal");
-        app.draw_dist_pending = false;
-    }
-
-    ImGui::SetNextWindowSize(ImVec2(310.0f, 0.0f), ImGuiCond_Always);
-    if (!ImGui::BeginPopupModal("Distribute Points##modal", nullptr,
-                                ImGuiWindowFlags_AlwaysAutoResize))
-        return;
-
-    // Shape summary
-    ImGui::TextDisabled("%d vertices  ·  %s",
-        (int)app.draw_verts.size(),
-        app.draw_closed ? "closed polygon" : "open polyline");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    // Show the N that will be applied (set in the sidebar, adjustable there)
-    ImGui::TextDisabled("→  %d points along perimeter", app.dist_perimeter_n);
-    ImGui::TextDisabled("Adjust N in the Annotations panel to change.");
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    float hw = (ImGui::GetContentRegionAvail().x
-                - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-
-    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 110,  60, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 60, 150,  85, 255));
-    if (ImGui::Button("Apply", ImVec2(hw, 0))) {
-        commit_drawn_shape(app);
-        ImGui::CloseCurrentPopup();
-    }
-    ImGui::PopStyleColor(2);
-
-    ImGui::SameLine();
-
-    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110,  40,  40, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160,  60,  60, 255));
-    if (ImGui::Button("Cancel", ImVec2(-1, 0))) {
-        app.draw_verts.clear();
-        app.draw_mode_active = false;
-        app.draw_closed      = false;
-        ImGui::CloseCurrentPopup();
-    }
-    ImGui::PopStyleColor(2);
-
-    ImGui::EndPopup();
-}
 
 // ── Panel: Image List ─────────────────────────────────────────────────────────
 
@@ -732,12 +676,14 @@ static void draw_panel_annotations(App& app) {
         focus_add = true;
     }
 
-    // ── Shape Annotation ──────────────────────────────────────────────────────
+    // ── Draw Mode ─────────────────────────────────────────────────────────────
     ImGui::Spacing();
-    ImGui::SeparatorText("Shape Annotation");
+    ImGui::SeparatorText("Draw Mode");
 
-    // ── Perimeter N — always visible so it can be tuned before or after drawing ──
-    ImGui::Text("Perimeter points (N)");
+    bool no_image = (app.cur < 0 || app.images.empty());
+
+    // N slider — always visible, usable before/during/after drawing
+    ImGui::Text("Points (N)");
     float slider_w = ImGui::GetContentRegionAvail().x - 60.0f;
     ImGui::SetNextItemWidth(slider_w > 40 ? slider_w : 40);
     ImGui::SliderInt("##perim", &app.dist_perimeter_n, 2, 512);
@@ -747,38 +693,75 @@ static void draw_panel_annotations(App& app) {
     app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 4096);
     ImGui::Spacing();
 
+    // Stroke state for current image
+    int stroke_count = 0;
+    if (!no_image) stroke_count = (int)app.images[app.cur].draw_strokes.size();
+
     if (app.draw_mode_active) {
-        // Active: show live status and cancel
-        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
-            "Drawing  (%d vert%s)",
-            (int)app.draw_verts.size(),
-            app.draw_verts.size() == 1 ? "ex" : "ices");
-        ImGui::TextDisabled("Click canvas to place vertices");
-        if (app.draw_verts.size() >= 3)
-            ImGui::TextDisabled("Click 1st vertex to close shape");
-        ImGui::TextDisabled("Enter = open path  |  Esc = cancel");
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f), "● Draw mode active");
+        if (stroke_count > 0)
+            ImGui::TextDisabled("%d stroke(s) on canvas", stroke_count);
+        else
+            ImGui::TextDisabled("Hold LMB and drag to draw");
+        ImGui::TextDisabled("Z / RMB = undo stroke");
+        ImGui::TextDisabled("Enter = apply  |  Esc = exit");
         ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 40, 40, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160, 60, 60, 255));
-        if (ImGui::Button("Cancel Draw", ImVec2(-1, 0))) {
-            app.draw_verts.clear();
+
+        // Apply — commits strokes → annotation points
+        bool no_strokes = (stroke_count == 0);
+        if (no_strokes) ImGui::BeginDisabled();
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 120,  60, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 55, 160,  80, 255));
+        if (ImGui::Button("Apply N Points", ImVec2(-1, 0)))
+            commit_draw_strokes(app);
+        ImGui::PopStyleColor(2);
+        if (no_strokes) ImGui::EndDisabled();
+
+        // Clear marks without placing points
+        if (!no_strokes) {
+            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 40, 40, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160, 60, 60, 255));
+            if (ImGui::Button("Clear Marks", ImVec2(-1, 0)))
+                app.images[app.cur].draw_strokes.clear();
+            ImGui::PopStyleColor(2);
+        }
+
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(70, 70, 80, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(95, 95, 108, 255));
+        if (ImGui::Button("Exit Draw Mode", ImVec2(-1, 0))) {
             app.draw_mode_active = false;
-            app.draw_closed      = false;
+            app.draw_is_drawing  = false;
         }
         ImGui::PopStyleColor(2);
+
     } else {
-        bool no_image = (app.cur < 0 || app.images.empty());
+        // Not in draw mode — show enter button
         if (no_image) ImGui::BeginDisabled();
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(55, 85, 145, 255));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(75, 115, 185, 255));
-        if (ImGui::Button("Draw Polygon", ImVec2(-1, 0))) {
+        if (ImGui::Button("Enter Draw Mode", ImVec2(-1, 0)))
             app.draw_mode_active = true;
-            app.draw_verts.clear();
-            app.draw_closed = false;
-        }
         ImGui::PopStyleColor(2);
         if (no_image) ImGui::EndDisabled();
-        ImGui::TextDisabled("Place shape, then distribute\nN points along its perimeter");
+
+        // If there are stored strokes, let user apply or clear even outside draw mode
+        if (stroke_count > 0) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("%d stroke(s) stored", stroke_count);
+            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 120,  60, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 55, 160,  80, 255));
+            if (ImGui::Button("Apply N Points##out", ImVec2(-1, 0)))
+                commit_draw_strokes(app);
+            ImGui::PopStyleColor(2);
+            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 40, 40, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160, 60, 60, 255));
+            if (ImGui::Button("Clear Marks##out", ImVec2(-1, 0)))
+                app.images[app.cur].draw_strokes.clear();
+            ImGui::PopStyleColor(2);
+        } else {
+            ImGui::TextDisabled("Draw marks → distribute N points");
+        }
     }
 
     // ── Points for current image ──────────────────────────────────────────────
@@ -975,53 +958,24 @@ static void draw_canvas(App& app) {
             }
         }
 
-        // ── In-progress polygon overlay ────────────────────────────────────
-        if (app.draw_mode_active && !app.draw_verts.empty()) {
-            const ImU32 LINE_COL  = IM_COL32(255, 220, 60, 210);
-            const ImU32 VERT_COL  = IM_COL32(255, 220, 60, 255);
-            const ImU32 CLOSE_COL = IM_COL32(100, 255, 120, 255); // green = snap target
-            const ImU32 FILL_COL  = IM_COL32(255, 220, 60,  28);  // very faint fill preview
-
-            int nv = (int)app.draw_verts.size();
-
-            // Faint filled interior preview (closed polygon with 3+ verts)
-            if (nv >= 3) {
-                std::vector<ImVec2> screen_verts(nv);
-                for (int i = 0; i < nv; ++i)
-                    screen_verts[i] = img_to_screen(app, app.draw_verts[i].x, app.draw_verts[i].y);
-                dl->AddConvexPolyFilled(screen_verts.data(), nv, FILL_COL);
-            }
-
-            // Edges between placed vertices
-            for (int i = 0; i + 1 < nv; ++i) {
-                ImVec2 a = img_to_screen(app, app.draw_verts[i].x,     app.draw_verts[i].y);
-                ImVec2 b = img_to_screen(app, app.draw_verts[i + 1].x, app.draw_verts[i + 1].y);
-                dl->AddLine(a, b, LINE_COL, 1.5f);
-            }
-
-            // Rubber-band: last vertex → current mouse position
-            if (app.cursor_in_canvas) {
-                ImVec2 last = img_to_screen(app, app.draw_verts.back().x, app.draw_verts.back().y);
-                ImVec2 cur  = ImGui::GetMousePos();
-                dl->AddLine(last, cur, IM_COL32(255, 220, 60, 90), 1.2f);
-                // Close preview: also draw from cursor back to first vertex if 2+ verts
-                if (nv >= 2) {
-                    ImVec2 first = img_to_screen(app, app.draw_verts[0].x, app.draw_verts[0].y);
-                    dl->AddLine(cur, first, IM_COL32(100, 255, 120, 55), 1.0f);
+        // ── Freehand stroke overlay (visible only in draw mode) ───────────────
+        if (app.draw_mode_active && !img.draw_strokes.empty()) {
+            for (int si = 0; si < (int)img.draw_strokes.size(); ++si) {
+                const auto& stroke = img.draw_strokes[si];
+                if (stroke.size() < 2) {
+                    // Single dot — draw a small circle
+                    if (!stroke.empty()) {
+                        ImVec2 sp = img_to_screen(app, stroke[0].x, stroke[0].y);
+                        dl->AddCircleFilled(sp, 2.5f, IM_COL32(255, 200, 50, 200));
+                    }
+                    continue;
                 }
-            }
-
-            // Vertex dots
-            for (int i = 0; i < nv; ++i) {
-                ImVec2 sp = img_to_screen(app, app.draw_verts[i].x, app.draw_verts[i].y);
-                // First vertex: green when >=3 verts (snap target to close)
-                bool is_close_target = (i == 0 && nv >= 3);
-                ImU32 vc = is_close_target ? CLOSE_COL : VERT_COL;
-                float radius = is_close_target ? 6.0f : 4.5f;
-                dl->AddCircleFilled(sp, radius + 2.0f, IM_COL32(0, 0, 0, 150));
-                dl->AddCircleFilled(sp, radius, vc);
-                if (is_close_target)
-                    dl->AddCircle(sp, radius + 4.0f, IM_COL32(100, 255, 120, 160), 0, 1.5f);
+                // Polyline for this stroke
+                for (int i = 0; i + 1 < (int)stroke.size(); ++i) {
+                    ImVec2 a = img_to_screen(app, stroke[i].x,     stroke[i].y);
+                    ImVec2 b = img_to_screen(app, stroke[i+1].x,   stroke[i+1].y);
+                    dl->AddLine(a, b, IM_COL32(255, 200, 50, 210), 2.0f);
+                }
             }
         }
 
@@ -1054,16 +1008,23 @@ static void draw_canvas(App& app) {
         }
     }
 
-    // Draw-mode canvas border + corner label (drawn outside clip so always visible)
+    // Draw-mode canvas border + corner label
     if (app.draw_mode_active) {
-        dl->AddRect(app.canvas_pos, cBR, IM_COL32(255, 220, 60, 180), 0, 0, 2.5f);
-        const char* lbl = "  DRAW MODE  ";
+        dl->AddRect(app.canvas_pos, cBR, IM_COL32(255, 200, 50, 180), 0, 0, 2.5f);
+        int sc = has_image ? (int)app.images[app.cur].draw_strokes.size() : 0;
+        char lbl[64];
+        if (app.draw_is_drawing)
+            snprintf(lbl, sizeof(lbl), "  DRAWING…  ");
+        else if (sc > 0)
+            snprintf(lbl, sizeof(lbl), "  DRAW MODE  ·  %d stroke(s)  ", sc);
+        else
+            snprintf(lbl, sizeof(lbl), "  DRAW MODE  ·  hold LMB to draw  ");
         ImVec2 ls = ImGui::CalcTextSize(lbl);
         ImVec2 lp = { app.canvas_pos.x + 6.0f, app.canvas_pos.y + 6.0f };
         dl->AddRectFilled({ lp.x - 2, lp.y - 1 },
                           { lp.x + ls.x + 2, lp.y + ls.y + 1 },
                           IM_COL32(0, 0, 0, 160), 3.0f);
-        dl->AddText(lp, IM_COL32(255, 220, 60, 255), lbl);
+        dl->AddText(lp, IM_COL32(255, 200, 50, 255), lbl);
     }
 
     // ── Input: InvisibleButton covers the canvas ───────────────────────────
@@ -1131,36 +1092,49 @@ static void draw_canvas(App& app) {
         }
     }
 
-    // ── Left-click ────────────────────────────────────────────────────────────
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning) {
-        if (app.draw_mode_active && has_image) {
-            // In draw mode: check if clicking near the first vertex to close
-            bool did_close = false;
-            if ((int)app.draw_verts.size() >= 3) {
-                ImVec2 first_sp = img_to_screen(app, app.draw_verts[0].x, app.draw_verts[0].y);
-                if (std::hypotf(mouse.x - first_sp.x, mouse.y - first_sp.y) < HOVER_RADIUS_PX * 1.5f) {
-                    app.draw_closed       = true;
-                    app.draw_dist_pending = true;
-                    did_close = true;
-                }
+    // ── Freehand stroke input (draw mode) ────────────────────────────────────
+    if (app.draw_mode_active && has_image && !app.is_panning) {
+        auto& dimg = app.images[app.cur];
+        bool lmb_down    = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        bool lmb_clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+
+        if (lmb_clicked && hovered) {
+            // Start a new stroke
+            dimg.draw_strokes.push_back({});
+            app.draw_is_drawing = true;
+        }
+
+        if (app.draw_is_drawing && lmb_down) {
+            // Append point if moved at least 1 image-pixel from last point
+            if (!dimg.draw_strokes.empty()) {
+                auto& stroke = dimg.draw_strokes.back();
+                float cx = std::clamp(img_mp.x, 0.0f, (float)dimg.w);
+                float cy = std::clamp(img_mp.y, 0.0f, (float)dimg.h);
+                if (stroke.empty() ||
+                    std::hypotf(cx - stroke.back().x, cy - stroke.back().y) >= 1.0f)
+                    stroke.push_back({ cx, cy });
             }
-            if (!did_close) {
-                // Add a new vertex (clamped to image)
-                const auto& img = app.images[app.cur];
-                app.draw_verts.push_back({
-                    std::clamp(img_mp.x, 0.0f, (float)img.w),
-                    std::clamp(img_mp.y, 0.0f, (float)img.h)
-                });
-            }
-        } else if (has_image) {
-            // Normal annotation mode
+        }
+
+        if (!lmb_down && app.draw_is_drawing) {
+            // Finish stroke — discard if it has fewer than 2 points
+            app.draw_is_drawing = false;
+            if (!dimg.draw_strokes.empty() &&
+                dimg.draw_strokes.back().size() < 2)
+                dimg.draw_strokes.pop_back();
+        }
+    }
+
+    // ── Left-click: normal annotation mode only ───────────────────────────────
+    if (!app.draw_mode_active &&
+        ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning) {
+        if (has_image) {
             if (app.hovered_pt >= 0) {
                 app.selected_pt = (app.selected_pt == app.hovered_pt) ? -1 : app.hovered_pt;
             } else {
                 auto& cur_img = app.images[app.cur];
                 float ix = std::clamp(img_mp.x, 0.0f, (float)cur_img.w);
                 float iy = std::clamp(img_mp.y, 0.0f, (float)cur_img.h);
-                // Sample the dominant nearby color from raw pixels at placement time
                 ImU32 col = sample_nearby_color(cur_img, ix, iy);
                 cur_img.pts.push_back({ ix, iy, app.active_cls, col });
                 app.selected_pt = (int)cur_img.pts.size() - 1;
@@ -1170,11 +1144,12 @@ static void draw_canvas(App& app) {
 
     // ── Right-click ───────────────────────────────────────────────────────────
     if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !app.is_panning) {
-        if (app.draw_mode_active) {
-            // Undo last placed vertex
-            if (!app.draw_verts.empty())
-                app.draw_verts.pop_back();
-        } else if (app.hovered_pt >= 0 && has_image) {
+        if (app.draw_mode_active && has_image) {
+            // Undo last stroke
+            auto& dimg = app.images[app.cur];
+            if (!dimg.draw_strokes.empty())
+                dimg.draw_strokes.pop_back();
+        } else if (!app.draw_mode_active && app.hovered_pt >= 0 && has_image) {
             app.images[app.cur].pts.erase(
                 app.images[app.cur].pts.begin() + app.hovered_pt);
             app.hovered_pt  = -1;
@@ -1186,14 +1161,15 @@ static void draw_canvas(App& app) {
     if (!io_wants_text) {
         if (app.draw_mode_active) {
             // ── Draw mode keys ────────────────────────────────────────────
-            // Enter → finalize as open polyline
-            if (ImGui::IsKeyPressed(ImGuiKey_Enter) && (int)app.draw_verts.size() >= 2) {
-                app.draw_closed       = false;
-                app.draw_dist_pending = true;
+            // Enter → apply strokes as annotation points
+            if (ImGui::IsKeyPressed(ImGuiKey_Enter) && has_image)
+                commit_draw_strokes(app);
+            // Z → undo last stroke
+            if (ImGui::IsKeyPressed(ImGuiKey_Z) && has_image) {
+                auto& dimg = app.images[app.cur];
+                if (!dimg.draw_strokes.empty())
+                    dimg.draw_strokes.pop_back();
             }
-            // Z → undo last vertex
-            if (ImGui::IsKeyPressed(ImGuiKey_Z) && !app.draw_verts.empty())
-                app.draw_verts.pop_back();
         } else {
             // ── Normal mode keys ──────────────────────────────────────────
             // F → fit image
@@ -1357,7 +1333,8 @@ int main(int argc, char* argv[]) {
     while (app.running) {
         // ── Determine whether we need continuous updates this iteration ──────
         bool continuous = app.cursor_in_canvas   // live color preview under cursor
-                       || app.draw_mode_active   // rubber-band polygon line
+                       || app.draw_mode_active   // stroke rendering + status label
+                       || app.draw_is_drawing    // actively painting a stroke
                        || app.is_panning;        // smooth pan feedback
         int wait_ms = continuous ? 16 : 200;
 
@@ -1376,9 +1353,9 @@ int main(int argc, char* argv[]) {
                 case SDL_EVENT_KEY_DOWN:
                     if (ev.key.key == SDLK_ESCAPE) {
                         if (app.draw_mode_active) {
-                            app.draw_verts.clear();
+                            // Exit draw mode — strokes are preserved, not cleared
                             app.draw_mode_active = false;
-                            app.draw_closed      = false;
+                            app.draw_is_drawing  = false;
                         } else {
                             app.running = false;
                         }
@@ -1421,7 +1398,6 @@ int main(int argc, char* argv[]) {
         draw_panel_images(app);
         draw_panel_annotations(app);
         draw_canvas(app);
-        draw_distribution_popup(app);
         draw_statusbar(app);
 
         ImGui::Render();

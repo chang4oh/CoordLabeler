@@ -5,6 +5,16 @@ Built with **SDL3**, **Dear ImGui** (docking branch), and **stb_image**.
 
 ---
 
+after making changes
+
+Delete the CMake cache and related files: Remove the CMakeCache.txt file and the CMakeFiles/ directory. This clears the old configuration that contains the incorrect paths:
+bash
+rm CMakeCache.txt
+rm -r CMakeFiles/
+
+or remove the build file and redo cmake
+or create another build folder and cmake
+
 ## Features
 
 - Load images via drag & drop or the **Open Files** dialog
@@ -39,18 +49,18 @@ The binary will be at `build/CoordLabeler` (or `build/Release/CoordLabeler.exe` 
 
 ## Controls
 
-| Action                        | Input                              |
-|-------------------------------|------------------------------------|
-| Add point                     | Left-click on canvas               |
-| Select point                  | Left-click existing point          |
-| Delete point (under cursor)   | Right-click on canvas              |
-| Delete selected point         | `Delete` / `Backspace`             |
-| Pan                           | `Space` + drag  or  Middle-mouse   |
-| Zoom                          | Scroll wheel (toward cursor)       |
-| Fit image to canvas           | `F`                                |
-| Next / Previous image         | `→` / `←`                         |
-| Switch active class (1–8)     | Number keys `1` – `8`             |
-| Reassign point class          | Right-click point in list          |
+| Action                      | Input                          |
+| --------------------------- | ------------------------------ |
+| Add point                   | Left-click on canvas           |
+| Select point                | Left-click existing point      |
+| Delete point (under cursor) | Right-click on canvas          |
+| Delete selected point       | `Delete` / `Backspace`         |
+| Pan                         | `Space` + drag or Middle-mouse |
+| Zoom                        | Scroll wheel (toward cursor)   |
+| Fit image to canvas         | `F`                            |
+| Next / Previous image       | `→` / `←`                      |
+| Switch active class (1–8)   | Number keys `1` – `8`          |
+| Reassign point class        | Right-click point in list      |
 
 ---
 
@@ -60,18 +70,18 @@ The binary will be at `build/CoordLabeler` (or `build/Release/CoordLabeler.exe` 
 
 ```json
 {
-  "classes": ["eye", "nose", "mouth"],
-  "images": [
-    {
-      "file": "face01.jpg",
-      "width": 1920,
-      "height": 1080,
-      "points": [
-        { "x": 312.0, "y": 215.5, "class": "eye" },
-        { "x": 487.0, "y": 215.5, "class": "eye" }
-      ]
-    }
-  ]
+	"classes": ["eye", "nose", "mouth"],
+	"images": [
+		{
+			"file": "face01.jpg",
+			"width": 1920,
+			"height": 1080,
+			"points": [
+				{ "x": 312.0, "y": 215.5, "class": "eye" },
+				{ "x": 487.0, "y": 215.5, "class": "eye" }
+			]
+		}
+	]
 }
 ```
 
