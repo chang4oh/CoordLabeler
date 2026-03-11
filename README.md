@@ -25,31 +25,32 @@ Built with **SDL3**, **Dear ImGui** (docking branch), and **stb_image**.
 Requires **CMake ≥ 3.20** and a C++17 compiler (MSVC 2019+, GCC 11+, Clang 13+).  
 Everything else (SDL3, ImGui, stb) is fetched automatically.
 
--B build holds the temp build files  
--DCMAKE_BUILD_TYPE=Release tells compiler to optimize
+```bash
+git clone <this-repo>
+cd coordlabeler
 
-automatically compile inside build  
-cmake --build build --config Release
-
-```WSL
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
 
+The binary will be at `build/CoordLabeler` (or `build/Release/CoordLabeler.exe` on Windows).
+
+---
+
 ## Controls
 
-| Action                      | Input                          |
-| --------------------------- | ------------------------------ |
-| Add point                   | Left-click on canvas           |
-| Select point                | Left-click existing point      |
-| Delete point (under cursor) | Right-click on canvas          |
-| Delete selected point       | `Delete` / `Backspace`         |
-| Pan                         | `Space` + drag or Middle-mouse |
-| Zoom                        | Scroll wheel (toward cursor)   |
-| Fit image to canvas         | `F`                            |
-| Next / Previous image       | `→` / `←`                      |
-| Switch active class (1–8)   | Number keys `1` – `8`          |
-| Reassign point class        | Right-click point in list      |
+| Action                        | Input                              |
+|-------------------------------|------------------------------------|
+| Add point                     | Left-click on canvas               |
+| Select point                  | Left-click existing point          |
+| Delete point (under cursor)   | Right-click on canvas              |
+| Delete selected point         | `Delete` / `Backspace`             |
+| Pan                           | `Space` + drag  or  Middle-mouse   |
+| Zoom                          | Scroll wheel (toward cursor)       |
+| Fit image to canvas           | `F`                                |
+| Next / Previous image         | `→` / `←`                         |
+| Switch active class (1–8)     | Number keys `1` – `8`             |
+| Reassign point class          | Right-click point in list          |
 
 ---
 
@@ -59,18 +60,18 @@ cmake --build build --config Release
 
 ```json
 {
-	"classes": ["eye", "nose", "mouth"],
-	"images": [
-		{
-			"file": "face01.jpg",
-			"width": 1920,
-			"height": 1080,
-			"points": [
-				{ "x": 312.0, "y": 215.5, "class": "eye" },
-				{ "x": 487.0, "y": 215.5, "class": "eye" }
-			]
-		}
-	]
+  "classes": ["eye", "nose", "mouth"],
+  "images": [
+    {
+      "file": "face01.jpg",
+      "width": 1920,
+      "height": 1080,
+      "points": [
+        { "x": 312.0, "y": 215.5, "class": "eye" },
+        { "x": 487.0, "y": 215.5, "class": "eye" }
+      ]
+    }
+  ]
 }
 ```
 

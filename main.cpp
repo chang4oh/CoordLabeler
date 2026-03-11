@@ -100,21 +100,35 @@ struct App {
     bool               draw_mode_active  = false;
     std::vector<ImVec2> draw_verts;        // placed vertices in image-space
     bool               draw_closed       = false; // true once user closes the shape
-
-    // Distribution popup state (persists across open/close of the modal)
     bool draw_dist_pending  = false; // triggers OpenPopup on the next frame
-    int  dist_perimeter_n   = 16;    // points distributed along the perimeter
-    int  dist_grid_spacing  = 30;    // pixel spacing for interior grid (closed only)
+    int  dist_perimeter_n   = 64;   // N points along the perimeter
+
+    // Filesystem — CSV is anchored to launch directory unless stem is absolute
+    std::string base_path;  // executable directory — CSV always written here
 };
 
 // ── Pixel sampling ────────────────────────────────────────────────────────────
 
-// Average RGBA pixels in a circular neighbourhood to get the dominant nearby color.
-// Radius is in image-space pixels (independent of zoom).
-static ImU32 sample_nearby_color(const ImageEntry& img, float px, float py, int radius = 7) {
+// Sample the color at an image pixel coordinate.
+// radius=0 (default): exact single pixel — maximum color fidelity for point placement.
+// radius>0: circular average — used for the cursor preview dot (noise-resistant display).
+static ImU32 sample_nearby_color(const ImageEntry& img, float px, float py, int radius = 0) {
     if (img.pixels.empty()) return IM_COL32(200, 200, 200, 255);
     int cx = (int)roundf(px);
     int cy = (int)roundf(py);
+
+    // ── Exact single-pixel path ──────────────────────────────────────────────
+    if (radius <= 0) {
+        if (cx < 0 || cy < 0 || cx >= img.w || cy >= img.h)
+            return IM_COL32(200, 200, 200, 255);
+        int idx = (cy * img.w + cx) * 4;
+        if (img.pixels[idx + 3] == 0) return IM_COL32(200, 200, 200, 255);
+        return IM_COL32(img.pixels[idx + 0],
+                        img.pixels[idx + 1],
+                        img.pixels[idx + 2], 255);
+    }
+
+    // ── Averaging path (radius > 0) ──────────────────────────────────────────
     long long sr = 0, sg = 0, sb = 0, count = 0;
     int r2 = radius * radius;
     for (int dy = -radius; dy <= radius; ++dy) {
@@ -125,7 +139,7 @@ static ImU32 sample_nearby_color(const ImageEntry& img, float px, float py, int 
             int ix = cx + dx;
             if (ix < 0 || ix >= img.w) continue;
             int idx = (iy * img.w + ix) * 4;
-            if (img.pixels[idx + 3] == 0) continue; // skip fully transparent
+            if (img.pixels[idx + 3] == 0) continue;
             sr += img.pixels[idx + 0];
             sg += img.pixels[idx + 1];
             sb += img.pixels[idx + 2];
@@ -257,7 +271,12 @@ static std::vector<std::string> csv_split(const std::string& line) {
 // the currently-loaded images, then write fresh rows for every loaded image.
 // This means re-exporting updates in place and preserves unrelated rows.
 static void export_csv(const App& app) {
-    std::string path = std::string(app.export_stem) + ".csv";
+    // If export_stem is already absolute, use it directly; otherwise anchor to
+    // the executable's directory so the CSV never lands in a random CWD.
+    fs::path stem(app.export_stem);
+    std::string path = (stem.is_absolute()
+        ? stem
+        : fs::path(app.base_path) / stem).string() + ".csv";
 
     // Build a set of filenames we own so we can filter stale rows
     std::vector<std::string> owned;
@@ -317,7 +336,10 @@ static void export_csv(const App& app) {
 // ── CSV import: load points for one image from the CSV (if it exists) ─────────
 
 static void load_points_from_csv(App& app, ImageEntry& entry) {
-    std::string csv_path = std::string(app.export_stem) + ".csv";
+    fs::path stem(app.export_stem);
+    std::string csv_path = (stem.is_absolute()
+        ? stem
+        : fs::path(app.base_path) / stem).string() + ".csv";
     std::ifstream in(csv_path);
     if (!in) return;  // no CSV yet — silently skip
 
@@ -360,20 +382,6 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
 
 // ── Geometry helpers ──────────────────────────────────────────────────────────
 
-// Ray-casting point-in-polygon (image-space)
-static bool point_in_polygon(const std::vector<ImVec2>& poly, float px, float py) {
-    int n = (int)poly.size();
-    bool inside = false;
-    for (int i = 0, j = n - 1; i < n; j = i++) {
-        float xi = poly[i].x, yi = poly[i].y;
-        float xj = poly[j].x, yj = poly[j].y;
-        if (((yi > py) != (yj > py)) &&
-            (px < (xj - xi) * (py - yi) / (yj - yi) + xi))
-            inside = !inside;
-    }
-    return inside;
-}
-
 // Distribute n evenly-spaced points along a polyline / closed polygon perimeter
 static std::vector<ImVec2> distribute_perimeter(
         const std::vector<ImVec2>& verts, int n, bool closed) {
@@ -412,28 +420,6 @@ static std::vector<ImVec2> distribute_perimeter(
     return out;
 }
 
-// Fill the interior of a closed polygon with a regular grid
-static std::vector<ImVec2> grid_infill_polygon(
-        const std::vector<ImVec2>& poly, float spacing) {
-    std::vector<ImVec2> out;
-    if ((int)poly.size() < 3 || spacing < 1.0f) return out;
-
-    float minx = poly[0].x, maxx = poly[0].x;
-    float miny = poly[0].y, maxy = poly[0].y;
-    for (const auto& v : poly) {
-        minx = std::min(minx, v.x); maxx = std::max(maxx, v.x);
-        miny = std::min(miny, v.y); maxy = std::max(maxy, v.y);
-    }
-    // Center the grid inside the bounding box
-    float offx = fmodf(maxx - minx, spacing) * 0.5f;
-    float offy = fmodf(maxy - miny, spacing) * 0.5f;
-    for (float y = miny + offy; y <= maxy; y += spacing)
-        for (float x = minx + offx; x <= maxx; x += spacing)
-            if (point_in_polygon(poly, x, y))
-                out.push_back({ x, y });
-    return out;
-}
-
 // Generate and commit all distribution points into the current image
 static void commit_drawn_shape(App& app) {
     if (app.cur < 0 || app.images.empty() || app.draw_verts.size() < 2) return;
@@ -441,18 +427,10 @@ static void commit_drawn_shape(App& app) {
     auto& img = app.images[app.cur];
     const auto& verts = app.draw_verts;
 
-    // Perimeter points — always generated
+    // Perimeter points — arc-length distributed along the outline
     for (const auto& p : distribute_perimeter(verts, app.dist_perimeter_n, app.draw_closed)) {
-        ImU32 col = sample_nearby_color(img, p.x, p.y);
+        ImU32 col = sample_nearby_color(img, p.x, p.y);  // exact pixel color
         img.pts.push_back({ p.x, p.y, app.active_cls, col });
-    }
-
-    // Grid infill — closed shapes only
-    if (app.draw_closed && app.dist_grid_spacing > 0) {
-        for (const auto& p : grid_infill_polygon(verts, (float)app.dist_grid_spacing)) {
-            ImU32 col = sample_nearby_color(img, p.x, p.y);
-            img.pts.push_back({ p.x, p.y, app.active_cls, col });
-        }
     }
 
     app.draw_verts.clear();
@@ -466,7 +444,6 @@ static void commit_drawn_shape(App& app) {
 // floats above all panels regardless of which window opened it.
 
 static void draw_distribution_popup(App& app) {
-    // Trigger open exactly once per draw sequence
     if (app.draw_dist_pending) {
         ImGui::OpenPopup("Distribute Points##modal");
         app.draw_dist_pending = false;
@@ -484,37 +461,9 @@ static void draw_distribution_popup(App& app) {
     ImGui::Separator();
     ImGui::Spacing();
 
-    // ── Perimeter ──────────────────────────────────────────────────────────
-    ImGui::Text("Perimeter points");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderInt("##perim", &app.dist_perimeter_n, 2, 256);
-    ImGui::SameLine(); // SameLine only used to show the InputInt inline
-    // also allow direct typing
-    ImGui::SetNextItemWidth(56.0f);
-    // (slider already committed, just show the value as read-only text)
-
-    // ── Grid infill (closed only) ───────────────────────────────────────────
-    int infill_count = 0;
-    if (app.draw_closed) {
-        ImGui::Spacing();
-        ImGui::Text("Grid spacing  (px)");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderInt("##grid", &app.dist_grid_spacing, 4, 300);
-
-        // Live preview: recompute infill count as the slider moves
-        if (!app.draw_verts.empty() && app.dist_grid_spacing > 0)
-            infill_count = (int)grid_infill_polygon(
-                app.draw_verts, (float)app.dist_grid_spacing).size();
-    }
-
-    // Summary line
-    ImGui::Spacing();
-    if (app.draw_closed)
-        ImGui::TextDisabled("→  %d perimeter  +  %d infill  =  %d points total",
-            app.dist_perimeter_n, infill_count,
-            app.dist_perimeter_n + infill_count);
-    else
-        ImGui::TextDisabled("→  %d points along path", app.dist_perimeter_n);
+    // Show the N that will be applied (set in the sidebar, adjustable there)
+    ImGui::TextDisabled("→  %d points along perimeter", app.dist_perimeter_n);
+    ImGui::TextDisabled("Adjust N in the Annotations panel to change.");
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -787,6 +736,17 @@ static void draw_panel_annotations(App& app) {
     ImGui::Spacing();
     ImGui::SeparatorText("Shape Annotation");
 
+    // ── Perimeter N — always visible so it can be tuned before or after drawing ──
+    ImGui::Text("Perimeter points (N)");
+    float slider_w = ImGui::GetContentRegionAvail().x - 60.0f;
+    ImGui::SetNextItemWidth(slider_w > 40 ? slider_w : 40);
+    ImGui::SliderInt("##perim", &app.dist_perimeter_n, 2, 512);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputInt("##perimN", &app.dist_perimeter_n, 0, 0);
+    app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 4096);
+    ImGui::Spacing();
+
     if (app.draw_mode_active) {
         // Active: show live status and cancel
         ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
@@ -818,7 +778,7 @@ static void draw_panel_annotations(App& app) {
         }
         ImGui::PopStyleColor(2);
         if (no_image) ImGui::EndDisabled();
-        ImGui::TextDisabled("Place shape, then distribute\npoints along its perimeter / fill");
+        ImGui::TextDisabled("Place shape, then distribute\nN points along its perimeter");
     }
 
     // ── Points for current image ──────────────────────────────────────────────
@@ -1067,21 +1027,6 @@ static void draw_canvas(App& app) {
 
         dl->PopClipRect();
 
-        // ── Crosshair cursor + preview dot ────────────────────────────────
-        if (app.cursor_in_canvas && app.hovered_pt < 0) {
-            ImVec2 mp  = ImGui::GetMousePos();
-            // Sample the pixel color the next point would receive
-            ImU32 col = sample_nearby_color(img, app.img_cursor_x, app.img_cursor_y);
-            // Full-width / full-height lines (thin, subtle)
-            dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
-                        IM_COL32(255,255,255,30), 1.0f);
-            dl->AddLine({ mp.x, app.canvas_pos.y }, { mp.x, cBR.y },
-                        IM_COL32(255,255,255,30), 1.0f);
-            // Preview dot showing actual sampled color
-            dl->AddCircleFilled(mp, 5.5f, IM_COL32(0,0,0,180));
-            dl->AddCircleFilled(mp, 4.5f, col);
-        }
-
     } else {
         // Empty state
         const char* msg = "Drop images here  or  open with 'Open Files'";
@@ -1089,6 +1034,24 @@ static void draw_canvas(App& app) {
         dl->AddText({ app.canvas_pos.x + (app.canvas_size.x - ts.x) * 0.5f,
                       app.canvas_pos.y + (app.canvas_size.y - ts.y) * 0.5f },
                     IM_COL32(100, 100, 110, 255), msg);
+    }
+
+    // ── Crosshair cursor — always visible when mouse is in canvas ─────────────
+    // Drawn outside the clip rect so it never gets clipped at image edges.
+    if (app.cursor_in_canvas) {
+        ImVec2 mp = ImGui::GetMousePos();
+        // Full-width / full-height guide lines (thin, subtle)
+        dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
+                    IM_COL32(255, 255, 255, 30), 1.0f);
+        dl->AddLine({ mp.x, app.canvas_pos.y }, { mp.x, cBR.y },
+                    IM_COL32(255, 255, 255, 30), 1.0f);
+        if (has_image) {
+            // Color preview dot: radius=2 averaging for a stable display color
+            const auto& cimg = app.images[app.cur];
+            ImU32 col = sample_nearby_color(cimg, app.img_cursor_x, app.img_cursor_y, 2);
+            dl->AddCircleFilled(mp, 5.5f, IM_COL32(0, 0, 0, 180));
+            dl->AddCircleFilled(mp, 4.5f, col);
+        }
     }
 
     // Draw-mode canvas border + corner label (drawn outside clip so always visible)
@@ -1323,6 +1286,13 @@ int main(int argc, char* argv[]) {
     }
 
     App app;
+
+    // Anchor the CSV directory to the executable's folder so the output never
+    // lands in a random working directory regardless of how the app is launched.
+    {
+        const char* sdl_base = SDL_GetBasePath();
+        app.base_path = sdl_base ? sdl_base : "";
+    }
 
     app.window = SDL_CreateWindow(
         "CoordLabeler — Image Annotation Tool",
