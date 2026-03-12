@@ -455,29 +455,91 @@ static void auto_detect_perimeter(App& app) {
     if (img.pixels.empty()) return;
 
     const int w = img.w, h = img.h;
+    const uint8_t* px = img.pixels.data();
 
-    auto is_bg = [&](int x, int y) -> bool {
+    // ── Step 1: Identify thin dark lines ──────────────────────────────────────
+    // "Near-black": all channels < 60. A near-black pixel is "thin" if along ANY
+    // of 4 axes, non-dark pixels exist on BOTH sides within THIN_R steps.
+    // Large dark areas fail this test (can't see across them in 5 px).
+    const int THIN_R    = 5;
+    const int DARK_CEIL = 60;   // per-channel max to be "near-black"
+
+    // Helper: true if pixel is non-dark or out-of-bounds or transparent
+    auto nondark_or_oob = [&](int x, int y) -> bool {
         if (x < 0 || y < 0 || x >= w || y >= h) return true;
-        int idx = (y * w + x) * 4;
-        if (img.pixels[idx + 3] < 10) return true;  // near-transparent
-        return img.pixels[idx]   >= 200 &&
-               img.pixels[idx+1] >= 200 &&
-               img.pixels[idx+2] >= 200;
+        int i = (y * w + x) * 4;
+        if (px[i + 3] < 10) return true;
+        return px[i] >= DARK_CEIL || px[i+1] >= DARK_CEIL || px[i+2] >= DARK_CEIL;
     };
 
-    // Mark edge pixels (4-connectivity boundary test)
-    std::vector<bool> edge(w * h, false);
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x)
-            if (!is_bg(x, y) &&
-                (is_bg(x-1,y) || is_bg(x+1,y) || is_bg(x,y-1) || is_bg(x,y+1)))
-                edge[y * w + x] = true;
+    std::vector<bool> thin_dark(w * h, false);
+    static const int AX[4][2] = {{1,0},{0,1},{1,1},{1,-1}};
 
-    // Greedy 8-connected chain walk — produces ordered strokes for arc-length distribution
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int i = (y * w + x) * 4;
+            if (px[i+3] < 10) continue;
+            // Only test near-black pixels
+            if (px[i] >= DARK_CEIL || px[i+1] >= DARK_CEIL || px[i+2] >= DARK_CEIL) continue;
+            // Test each axis: does a non-dark pixel appear on BOTH sides?
+            for (const auto& ax : AX) {
+                bool found_pos = false, found_neg = false;
+                for (int s = 1; s <= THIN_R; ++s) {
+                    if (!found_pos) found_pos = nondark_or_oob(x + ax[0]*s, y + ax[1]*s);
+                    if (!found_neg) found_neg = nondark_or_oob(x - ax[0]*s, y - ax[1]*s);
+                    if (found_pos && found_neg) break;
+                }
+                if (found_pos && found_neg) { thin_dark[y * w + x] = true; break; }
+            }
+        }
+    }
+
+    // ── Step 2: Detect color-change edges ────────────────────────────────────
+    // A pixel is an edge if any 4-neighbor triggers one of:
+    //   a) Neighbor is transparent/background          → content boundary
+    //   b) Neighbor is thin_dark                       → region borders a pen line
+    //   c) Neighbor has Euclidean color distance > 50  → distinct color region
+    // Thin-dark pixels and transparent pixels are never themselves edge pixels.
+    const int COLOR_THRESH2 = 50 * 50;  // 50 Euclidean units in RGB space
+
+    auto in_bounds = [&](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h; };
+
+    std::vector<bool> edge(w * h, false);
+    static const int DX4[] = {1, -1,  0, 0};
+    static const int DY4[] = {0,  0,  1,-1};
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int i = (y * w + x) * 4;
+            if (px[i+3] < 10) continue;            // skip transparent
+            if (thin_dark[y * w + x]) continue;    // skip thin-dark lines
+
+            for (int d = 0; d < 4; ++d) {
+                int nx = x + DX4[d], ny = y + DY4[d];
+
+                // (a) Out of bounds or transparent → content boundary
+                if (!in_bounds(nx, ny)) { edge[y*w+x] = true; break; }
+                int ni = (ny * w + nx) * 4;
+                if (px[ni+3] < 10) { edge[y*w+x] = true; break; }
+
+                // (b) Neighbor is a thin dark line → this pixel is a region boundary
+                if (thin_dark[ny * w + nx]) { edge[y*w+x] = true; break; }
+
+                // (c) Significant color difference to a real (non-thin-dark) neighbor
+                int dr = (int)px[i]   - px[ni];
+                int dg = (int)px[i+1] - px[ni+1];
+                int db = (int)px[i+2] - px[ni+2];
+                if (dr*dr + dg*dg + db*db > COLOR_THRESH2) { edge[y*w+x] = true; break; }
+            }
+        }
+    }
+
+    // ── Step 3: Chain into ordered strokes (greedy 8-connected walk) ─────────
+    // Prefer to continue in the same direction to produce longer, smoother strokes.
     static const int dx8[] = { 1, 1, 0,-1,-1,-1, 0, 1 };
     static const int dy8[] = { 0, 1, 1, 1, 0,-1,-1,-1 };
-    std::vector<bool> visited(w * h, false);
 
+    std::vector<bool> visited(w * h, false);
     img.draw_strokes.clear();
 
     for (int sy = 0; sy < h; ++sy) {
@@ -486,16 +548,20 @@ static void auto_detect_perimeter(App& app) {
 
             std::vector<ImVec2> stroke;
             int cx = sx, cy = sy;
+            int prev_dir = 0;  // bias the walk to continue in the same direction
+
             while (true) {
                 visited[cy * w + cx] = true;
                 stroke.push_back({ (float)cx, (float)cy });
 
+                // Try directions starting from prev_dir so the walk stays smooth
                 int nx = -1, ny = -1;
-                for (int d = 0; d < 8; ++d) {
+                for (int dd = 0; dd < 8; ++dd) {
+                    int d  = (prev_dir + dd) % 8;
                     int tx = cx + dx8[d], ty = cy + dy8[d];
                     if (tx >= 0 && ty >= 0 && tx < w && ty < h &&
                         edge[ty * w + tx] && !visited[ty * w + tx]) {
-                        nx = tx; ny = ty; break;
+                        nx = tx; ny = ty; prev_dir = d; break;
                     }
                 }
                 if (nx < 0) break;
@@ -505,12 +571,12 @@ static void auto_detect_perimeter(App& app) {
             if (stroke.size() >= 2)
                 img.draw_strokes.push_back(std::move(stroke));
 
-            // Safety cap — prevents thousands of tiny strokes on very complex images
-            if (img.draw_strokes.size() >= 2000) goto done;
+            if (img.draw_strokes.size() >= 5000) goto detect_done;
         }
     }
-    done:
-    SDL_Log("Auto-detect: %d stroke(s) generated", (int)img.draw_strokes.size());
+    detect_done:
+    SDL_Log("Auto-detect: %d stroke(s) from color edges (thin-line aware)",
+            (int)img.draw_strokes.size());
 }
 
 // ── Eraser ────────────────────────────────────────────────────────────────────
