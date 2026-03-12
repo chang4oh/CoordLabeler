@@ -103,6 +103,8 @@ struct App {
     // They are visible on the canvas only while draw_mode_active is true.
     bool draw_mode_active = false;
     bool draw_is_drawing  = false;  // LMB currently held and painting a stroke
+    bool eraser_mode      = false;  // LMB erases stroke points instead of drawing
+    int  eraser_radius_px = 20;     // screen-pixel radius of the eraser circle
     int  dist_perimeter_n = 64;     // N points to distribute across all strokes on Apply
 
     // Filesystem — CSV is anchored to launch directory unless stem is absolute
@@ -406,17 +408,14 @@ static void commit_draw_strokes(App& app) {
         }
     }
 
-    if (segs.empty() || total_len < 1.0f) {
-        img.draw_strokes.clear();
-        return;
-    }
+    if (segs.empty() || total_len < 1.0f) return;
 
     int n = std::max(1, app.dist_perimeter_n);
     float step = total_len / (float)n;
+    int placed = 0;
 
     for (int k = 0; k < n; ++k) {
         float t = k * step;
-        // Binary search: find segment whose arc_start <= t < arc_start + seg_len
         int lo = 0, hi = (int)segs.size() - 1;
         while (lo < hi) {
             int mid = (lo + hi + 1) / 2;
@@ -429,17 +428,122 @@ static void commit_draw_strokes(App& app) {
         float px = segs[lo].a.x + alpha * (segs[lo].b.x - segs[lo].a.x);
         float py = segs[lo].a.y + alpha * (segs[lo].b.y - segs[lo].a.y);
         ImU32 col = sample_nearby_color(img, px, py);
+        // Skip near-white / background pixels (r,g,b all ≥ 200 = no real content)
+        uint8_t r = (col >>  0) & 0xFF;
+        uint8_t g = (col >>  8) & 0xFF;
+        uint8_t b = (col >> 16) & 0xFF;
+        if (r >= 200 && g >= 200 && b >= 200) continue;
         img.pts.push_back({ px, py, app.active_cls, col });
+        ++placed;
     }
 
-    img.draw_strokes.clear();
+    // Strokes are intentionally kept — user can re-apply with a different N or keep editing.
     app.selected_pt = -1;
-    SDL_Log("Committed %d stroke point(s) → %d annotation point(s)", n, (int)img.pts.size());
+    SDL_Log("Apply: %d candidate(s) → %d placed (white pixels skipped)", n, placed);
 }
 
 
 
-// ── Panel: Image List ─────────────────────────────────────────────────────────
+// ── Auto-detect perimeter ─────────────────────────────────────────────────────
+// Scans the image for edge pixels (non-background touching background), then
+// chains them into ordered strokes via an 8-connected greedy walk.
+// "Background" = fully/near-transparent OR all channels ≥ 200 (white).
+// Replaces any existing strokes for the current image.
+static void auto_detect_perimeter(App& app) {
+    if (app.cur < 0 || app.images.empty()) return;
+    auto& img = app.images[app.cur];
+    if (img.pixels.empty()) return;
+
+    const int w = img.w, h = img.h;
+
+    auto is_bg = [&](int x, int y) -> bool {
+        if (x < 0 || y < 0 || x >= w || y >= h) return true;
+        int idx = (y * w + x) * 4;
+        if (img.pixels[idx + 3] < 10) return true;  // near-transparent
+        return img.pixels[idx]   >= 200 &&
+               img.pixels[idx+1] >= 200 &&
+               img.pixels[idx+2] >= 200;
+    };
+
+    // Mark edge pixels (4-connectivity boundary test)
+    std::vector<bool> edge(w * h, false);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (!is_bg(x, y) &&
+                (is_bg(x-1,y) || is_bg(x+1,y) || is_bg(x,y-1) || is_bg(x,y+1)))
+                edge[y * w + x] = true;
+
+    // Greedy 8-connected chain walk — produces ordered strokes for arc-length distribution
+    static const int dx8[] = { 1, 1, 0,-1,-1,-1, 0, 1 };
+    static const int dy8[] = { 0, 1, 1, 1, 0,-1,-1,-1 };
+    std::vector<bool> visited(w * h, false);
+
+    img.draw_strokes.clear();
+
+    for (int sy = 0; sy < h; ++sy) {
+        for (int sx = 0; sx < w; ++sx) {
+            if (!edge[sy * w + sx] || visited[sy * w + sx]) continue;
+
+            std::vector<ImVec2> stroke;
+            int cx = sx, cy = sy;
+            while (true) {
+                visited[cy * w + cx] = true;
+                stroke.push_back({ (float)cx, (float)cy });
+
+                int nx = -1, ny = -1;
+                for (int d = 0; d < 8; ++d) {
+                    int tx = cx + dx8[d], ty = cy + dy8[d];
+                    if (tx >= 0 && ty >= 0 && tx < w && ty < h &&
+                        edge[ty * w + tx] && !visited[ty * w + tx]) {
+                        nx = tx; ny = ty; break;
+                    }
+                }
+                if (nx < 0) break;
+                cx = nx; cy = ny;
+            }
+
+            if (stroke.size() >= 2)
+                img.draw_strokes.push_back(std::move(stroke));
+
+            // Safety cap — prevents thousands of tiny strokes on very complex images
+            if (img.draw_strokes.size() >= 2000) goto done;
+        }
+    }
+    done:
+    SDL_Log("Auto-detect: %d stroke(s) generated", (int)img.draw_strokes.size());
+}
+
+// ── Eraser ────────────────────────────────────────────────────────────────────
+// Removes all stroke points within eraser_radius_px screen pixels of (mx, my).
+// Strokes are split at erased gaps rather than deleted wholesale.
+static void erase_strokes_at(App& app, float mx, float my) {
+    if (app.cur < 0 || app.images.empty()) return;
+    auto& img = app.images[app.cur];
+    if (img.draw_strokes.empty()) return;
+
+    float r = (float)app.eraser_radius_px;
+    std::vector<std::vector<ImVec2>> new_strokes;
+
+    for (const auto& stroke : img.draw_strokes) {
+        std::vector<ImVec2> current;
+        for (const auto& pt : stroke) {
+            ImVec2 sp = img_to_screen(app, pt.x, pt.y);
+            if (std::hypotf(sp.x - mx, sp.y - my) < r) {
+                // Erased point — flush sub-stroke then start fresh
+                if (current.size() >= 2)
+                    new_strokes.push_back(std::move(current));
+                current.clear();
+            } else {
+                current.push_back(pt);
+            }
+        }
+        if (current.size() >= 2)
+            new_strokes.push_back(std::move(current));
+    }
+    img.draw_strokes = std::move(new_strokes);
+}
+
+
 
 static void draw_panel_images(App& app) {
     ImGui::Begin("Images");
@@ -698,16 +802,62 @@ static void draw_panel_annotations(App& app) {
     if (!no_image) stroke_count = (int)app.images[app.cur].draw_strokes.size();
 
     if (app.draw_mode_active) {
-        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f), "● Draw mode active");
+        // Status line
+        if (app.eraser_mode)
+            ImGui::TextColored(ImVec4(0.6f, 0.85f, 1.0f, 1.0f), "◯ Eraser active");
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f), "● Draw mode active");
         if (stroke_count > 0)
             ImGui::TextDisabled("%d stroke(s) on canvas", stroke_count);
         else
-            ImGui::TextDisabled("Hold LMB and drag to draw");
-        ImGui::TextDisabled("Z / RMB = undo stroke");
-        ImGui::TextDisabled("Enter = apply  |  Esc = exit");
+            ImGui::TextDisabled(app.eraser_mode ? "Drag LMB to erase marks"
+                                                : "Hold LMB and drag to draw");
+        ImGui::TextDisabled("Z / RMB = undo stroke  |  Enter = apply");
         ImGui::Spacing();
 
-        // Apply — commits strokes → annotation points
+        // ── Auto Detect ──────────────────────────────────────────────────────
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 70,  55, 140, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 95,  75, 185, 255));
+        if (ImGui::Button("Auto Detect Perimeter", ImVec2(-1, 0)))
+            auto_detect_perimeter(app);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Traces the outline of all non-white content\n"
+                              "in the image and adds it as draw marks.\n"
+                              "Replaces any existing marks.");
+        ImGui::PopStyleColor(2);
+        ImGui::Spacing();
+
+        // ── Draw / Eraser toggle ─────────────────────────────────────────────
+        {
+            float hw = (ImGui::GetContentRegionAvail().x
+                        - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+
+            // Draw button — highlighted when NOT in eraser mode
+            if (!app.eraser_mode) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(55, 100, 55, 255));
+            else                  ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(45, 45, 55, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(75, 130, 75, 255));
+            if (ImGui::Button("✏ Draw", ImVec2(hw, 0))) app.eraser_mode = false;
+            ImGui::PopStyleColor(2);
+
+            ImGui::SameLine();
+
+            // Eraser button — highlighted when eraser IS active
+            if (app.eraser_mode) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(50, 110, 155, 255));
+            else                 ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(45, 45, 55, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 140, 185, 255));
+            if (ImGui::Button("◯ Eraser", ImVec2(-1, 0))) app.eraser_mode = true;
+            ImGui::PopStyleColor(2);
+        }
+
+        // Eraser radius slider — only shown when eraser is active
+        if (app.eraser_mode) {
+            ImGui::Text("Eraser radius (px)");
+            ImGui::SetNextItemWidth(-1);
+            ImGui::SliderInt("##erad", &app.eraser_radius_px, 4, 120);
+        }
+        ImGui::Spacing();
+
+        // ── Apply ─────────────────────────────────────────────────────────────
         bool no_strokes = (stroke_count == 0);
         if (no_strokes) ImGui::BeginDisabled();
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 120,  60, 255));
@@ -990,41 +1140,54 @@ static void draw_canvas(App& app) {
                     IM_COL32(100, 100, 110, 255), msg);
     }
 
-    // ── Crosshair cursor — always visible when mouse is in canvas ─────────────
-    // Drawn outside the clip rect so it never gets clipped at image edges.
+    // ── Crosshair cursor / eraser circle — always visible when mouse is in canvas ──
     if (app.cursor_in_canvas) {
         ImVec2 mp = ImGui::GetMousePos();
-        // Full-width / full-height guide lines (thin, subtle)
-        dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
-                    IM_COL32(255, 255, 255, 30), 1.0f);
-        dl->AddLine({ mp.x, app.canvas_pos.y }, { mp.x, cBR.y },
-                    IM_COL32(255, 255, 255, 30), 1.0f);
-        if (has_image) {
-            // Color preview dot: radius=2 averaging for a stable display color
-            const auto& cimg = app.images[app.cur];
-            ImU32 col = sample_nearby_color(cimg, app.img_cursor_x, app.img_cursor_y, 2);
-            dl->AddCircleFilled(mp, 5.5f, IM_COL32(0, 0, 0, 180));
-            dl->AddCircleFilled(mp, 4.5f, col);
+        if (app.draw_mode_active && app.eraser_mode) {
+            // Eraser: show a white circle at cursor, no crosshair
+            float r = (float)app.eraser_radius_px;
+            dl->AddCircle(mp, r, IM_COL32(255, 255, 255, 200), 0, 1.5f);
+            dl->AddCircle(mp, r, IM_COL32(0, 0, 0, 100), 0, 3.0f); // dark outline
+        } else {
+            // Normal crosshair
+            dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
+                        IM_COL32(255, 255, 255, 30), 1.0f);
+            dl->AddLine({ mp.x, app.canvas_pos.y }, { mp.x, cBR.y },
+                        IM_COL32(255, 255, 255, 30), 1.0f);
+            if (has_image) {
+                const auto& cimg = app.images[app.cur];
+                ImU32 col = sample_nearby_color(cimg, app.img_cursor_x, app.img_cursor_y, 2);
+                dl->AddCircleFilled(mp, 5.5f, IM_COL32(0, 0, 0, 180));
+                dl->AddCircleFilled(mp, 4.5f, col);
+            }
         }
     }
 
     // Draw-mode canvas border + corner label
     if (app.draw_mode_active) {
-        dl->AddRect(app.canvas_pos, cBR, IM_COL32(255, 200, 50, 180), 0, 0, 2.5f);
+        ImU32 border_col = app.eraser_mode
+            ? IM_COL32(100, 180, 255, 180)
+            : IM_COL32(255, 200,  50, 180);
+        dl->AddRect(app.canvas_pos, cBR, border_col, 0, 0, 2.5f);
         int sc = has_image ? (int)app.images[app.cur].draw_strokes.size() : 0;
-        char lbl[64];
-        if (app.draw_is_drawing)
+        char lbl[80];
+        if (app.eraser_mode)
+            snprintf(lbl, sizeof(lbl), "  ERASER  ·  radius %dpx  ", app.eraser_radius_px);
+        else if (app.draw_is_drawing)
             snprintf(lbl, sizeof(lbl), "  DRAWING…  ");
         else if (sc > 0)
             snprintf(lbl, sizeof(lbl), "  DRAW MODE  ·  %d stroke(s)  ", sc);
         else
             snprintf(lbl, sizeof(lbl), "  DRAW MODE  ·  hold LMB to draw  ");
+        ImU32 lbl_col = app.eraser_mode
+            ? IM_COL32(100, 200, 255, 255)
+            : IM_COL32(255, 200,  50, 255);
         ImVec2 ls = ImGui::CalcTextSize(lbl);
         ImVec2 lp = { app.canvas_pos.x + 6.0f, app.canvas_pos.y + 6.0f };
         dl->AddRectFilled({ lp.x - 2, lp.y - 1 },
                           { lp.x + ls.x + 2, lp.y + ls.y + 1 },
                           IM_COL32(0, 0, 0, 160), 3.0f);
-        dl->AddText(lp, IM_COL32(255, 200, 50, 255), lbl);
+        dl->AddText(lp, lbl_col, lbl);
     }
 
     // ── Input: InvisibleButton covers the canvas ───────────────────────────
@@ -1098,30 +1261,34 @@ static void draw_canvas(App& app) {
         bool lmb_down    = ImGui::IsMouseDown(ImGuiMouseButton_Left);
         bool lmb_clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
 
-        if (lmb_clicked && hovered) {
-            // Start a new stroke
-            dimg.draw_strokes.push_back({});
-            app.draw_is_drawing = true;
-        }
-
-        if (app.draw_is_drawing && lmb_down) {
-            // Append point if moved at least 1 image-pixel from last point
-            if (!dimg.draw_strokes.empty()) {
-                auto& stroke = dimg.draw_strokes.back();
-                float cx = std::clamp(img_mp.x, 0.0f, (float)dimg.w);
-                float cy = std::clamp(img_mp.y, 0.0f, (float)dimg.h);
-                if (stroke.empty() ||
-                    std::hypotf(cx - stroke.back().x, cy - stroke.back().y) >= 1.0f)
-                    stroke.push_back({ cx, cy });
+        if (app.eraser_mode) {
+            // ── Eraser: drag erases stroke points near cursor ─────────────
+            if (lmb_down && hovered)
+                erase_strokes_at(app, mouse.x, mouse.y);
+        } else {
+            // ── Draw: drag paints a new stroke ────────────────────────────
+            if (lmb_clicked && hovered) {
+                dimg.draw_strokes.push_back({});
+                app.draw_is_drawing = true;
             }
-        }
 
-        if (!lmb_down && app.draw_is_drawing) {
-            // Finish stroke — discard if it has fewer than 2 points
-            app.draw_is_drawing = false;
-            if (!dimg.draw_strokes.empty() &&
-                dimg.draw_strokes.back().size() < 2)
-                dimg.draw_strokes.pop_back();
+            if (app.draw_is_drawing && lmb_down) {
+                if (!dimg.draw_strokes.empty()) {
+                    auto& stroke = dimg.draw_strokes.back();
+                    float cx = std::clamp(img_mp.x, 0.0f, (float)dimg.w);
+                    float cy = std::clamp(img_mp.y, 0.0f, (float)dimg.h);
+                    if (stroke.empty() ||
+                        std::hypotf(cx - stroke.back().x, cy - stroke.back().y) >= 1.0f)
+                        stroke.push_back({ cx, cy });
+                }
+            }
+
+            if (!lmb_down && app.draw_is_drawing) {
+                app.draw_is_drawing = false;
+                if (!dimg.draw_strokes.empty() &&
+                    dimg.draw_strokes.back().size() < 2)
+                    dimg.draw_strokes.pop_back();
+            }
         }
     }
 
@@ -1335,6 +1502,7 @@ int main(int argc, char* argv[]) {
         bool continuous = app.cursor_in_canvas   // live color preview under cursor
                        || app.draw_mode_active   // stroke rendering + status label
                        || app.draw_is_drawing    // actively painting a stroke
+                       || (app.draw_mode_active && app.eraser_mode) // eraser circle tracks cursor
                        || app.is_panning;        // smooth pan feedback
         int wait_ms = continuous ? 16 : 200;
 
@@ -1356,6 +1524,7 @@ int main(int argc, char* argv[]) {
                             // Exit draw mode — strokes are preserved, not cleared
                             app.draw_mode_active = false;
                             app.draw_is_drawing  = false;
+                            app.eraser_mode      = false;
                         } else {
                             app.running = false;
                         }
