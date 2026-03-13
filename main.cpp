@@ -449,134 +449,179 @@ static void commit_draw_strokes(App& app) {
 // chains them into ordered strokes via an 8-connected greedy walk.
 // "Background" = fully/near-transparent OR all channels ≥ 200 (white).
 // Replaces any existing strokes for the current image.
-static void auto_detect_perimeter(App& app) {
+// ── Auto-place drones: importance-weighted Poisson disk sampling ──────────────
+// Directly places N annotation points — no intermediate strokes.
+//
+// Weight model (per pixel):
+//   0                  — transparent or near-white background
+//   base               — interior content pixel (saturation-weighted for color fills)
+//   base × edge_boost  — near a color boundary (important for shape definition)
+//   × outline_boost    — dark + strong edge = cartoon black outline (highest priority)
+//
+// Poisson disk constraint ensures drones are never stacked — minimum spacing is
+// derived from the content area so N drones cover the whole figure evenly.
+static void auto_place_drones(App& app) {
     if (app.cur < 0 || app.images.empty()) return;
     auto& img = app.images[app.cur];
     if (img.pixels.empty()) return;
 
-    const int w = img.w, h = img.h;
-    const uint8_t* px = img.pixels.data();
+    const int   w   = img.w, h = img.h;
+    const uint8_t* raw = img.pixels.data();   // RGBA, row-major
+    const int   N   = std::max(1, app.dist_perimeter_n);
 
-    // ── Step 1: Identify thin dark lines ──────────────────────────────────────
-    // "Near-black": all channels < 60. A near-black pixel is "thin" if along ANY
-    // of 4 axes, non-dark pixels exist on BOTH sides within THIN_R steps.
-    // Large dark areas fail this test (can't see across them in 5 px).
-    const int THIN_R    = 5;
-    const int DARK_CEIL = 60;   // per-channel max to be "near-black"
+    // ── Build importance weight map ───────────────────────────────────────────
+    std::vector<float> wmap(w * h, 0.0f);
+    long long content_px = 0;
 
-    // Helper: true if pixel is non-dark or out-of-bounds or transparent
-    auto nondark_or_oob = [&](int x, int y) -> bool {
-        if (x < 0 || y < 0 || x >= w || y >= h) return true;
-        int i = (y * w + x) * 4;
-        if (px[i + 3] < 10) return true;
-        return px[i] >= DARK_CEIL || px[i+1] >= DARK_CEIL || px[i+2] >= DARK_CEIL;
-    };
-
-    std::vector<bool> thin_dark(w * h, false);
-    static const int AX[4][2] = {{1,0},{0,1},{1,1},{1,-1}};
+    static const int DX4[] = {1,-1, 0, 0};
+    static const int DY4[] = {0, 0, 1,-1};
 
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             int i = (y * w + x) * 4;
-            if (px[i+3] < 10) continue;
-            // Only test near-black pixels
-            if (px[i] >= DARK_CEIL || px[i+1] >= DARK_CEIL || px[i+2] >= DARK_CEIL) continue;
-            // Test each axis: does a non-dark pixel appear on BOTH sides?
-            for (const auto& ax : AX) {
-                bool found_pos = false, found_neg = false;
-                for (int s = 1; s <= THIN_R; ++s) {
-                    if (!found_pos) found_pos = nondark_or_oob(x + ax[0]*s, y + ax[1]*s);
-                    if (!found_neg) found_neg = nondark_or_oob(x - ax[0]*s, y - ax[1]*s);
-                    if (found_pos && found_neg) break;
-                }
-                if (found_pos && found_neg) { thin_dark[y * w + x] = true; break; }
-            }
-        }
-    }
 
-    // ── Step 2: Detect color-change edges ────────────────────────────────────
-    // A pixel is an edge if any 4-neighbor triggers one of:
-    //   a) Neighbor is transparent/background          → content boundary
-    //   b) Neighbor is thin_dark                       → region borders a pen line
-    //   c) Neighbor has Euclidean color distance > 50  → distinct color region
-    // Thin-dark pixels and transparent pixels are never themselves edge pixels.
-    const int COLOR_THRESH2 = 50 * 50;  // 50 Euclidean units in RGB space
+            // Skip transparent
+            if (raw[i+3] < 10) continue;
+            // Skip near-white background (all channels > 230)
+            if (raw[i] > 230 && raw[i+1] > 230 && raw[i+2] > 230) continue;
 
-    auto in_bounds = [&](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h; };
+            ++content_px;
 
-    std::vector<bool> edge(w * h, false);
-    static const int DX4[] = {1, -1,  0, 0};
-    static const int DY4[] = {0,  0,  1,-1};
-
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            int i = (y * w + x) * 4;
-            if (px[i+3] < 10) continue;            // skip transparent
-            if (thin_dark[y * w + x]) continue;    // skip thin-dark lines
-
+            // Max color distance to any valid 4-neighbor
+            float max_grad = 0.0f;
             for (int d = 0; d < 4; ++d) {
                 int nx = x + DX4[d], ny = y + DY4[d];
-
-                // (a) Out of bounds or transparent → content boundary
-                if (!in_bounds(nx, ny)) { edge[y*w+x] = true; break; }
-                int ni = (ny * w + nx) * 4;
-                if (px[ni+3] < 10) { edge[y*w+x] = true; break; }
-
-                // (b) Neighbor is a thin dark line → this pixel is a region boundary
-                if (thin_dark[ny * w + nx]) { edge[y*w+x] = true; break; }
-
-                // (c) Significant color difference to a real (non-thin-dark) neighbor
-                int dr = (int)px[i]   - px[ni];
-                int dg = (int)px[i+1] - px[ni+1];
-                int db = (int)px[i+2] - px[ni+2];
-                if (dr*dr + dg*dg + db*db > COLOR_THRESH2) { edge[y*w+x] = true; break; }
-            }
-        }
-    }
-
-    // ── Step 3: Chain into ordered strokes (greedy 8-connected walk) ─────────
-    // Prefer to continue in the same direction to produce longer, smoother strokes.
-    static const int dx8[] = { 1, 1, 0,-1,-1,-1, 0, 1 };
-    static const int dy8[] = { 0, 1, 1, 1, 0,-1,-1,-1 };
-
-    std::vector<bool> visited(w * h, false);
-    img.draw_strokes.clear();
-
-    for (int sy = 0; sy < h; ++sy) {
-        for (int sx = 0; sx < w; ++sx) {
-            if (!edge[sy * w + sx] || visited[sy * w + sx]) continue;
-
-            std::vector<ImVec2> stroke;
-            int cx = sx, cy = sy;
-            int prev_dir = 0;  // bias the walk to continue in the same direction
-
-            while (true) {
-                visited[cy * w + cx] = true;
-                stroke.push_back({ (float)cx, (float)cy });
-
-                // Try directions starting from prev_dir so the walk stays smooth
-                int nx = -1, ny = -1;
-                for (int dd = 0; dd < 8; ++dd) {
-                    int d  = (prev_dir + dd) % 8;
-                    int tx = cx + dx8[d], ty = cy + dy8[d];
-                    if (tx >= 0 && ty >= 0 && tx < w && ty < h &&
-                        edge[ty * w + tx] && !visited[ty * w + tx]) {
-                        nx = tx; ny = ty; prev_dir = d; break;
-                    }
+                if (nx < 0 || ny < 0 || nx >= w || ny >= h) {
+                    max_grad = 255.0f; continue;  // image boundary = hard edge
                 }
-                if (nx < 0) break;
-                cx = nx; cy = ny;
+                int ni = (ny * w + nx) * 4;
+                if (raw[ni+3] < 10 || (raw[ni]>230&&raw[ni+1]>230&&raw[ni+2]>230)) {
+                    max_grad = 255.0f; continue;  // neighbor is background = hard edge
+                }
+                float dr = (float)raw[i]   - raw[ni];
+                float dg = (float)raw[i+1] - raw[ni+1];
+                float db = (float)raw[i+2] - raw[ni+2];
+                max_grad = std::max(max_grad, sqrtf(dr*dr + dg*dg + db*db));
             }
 
-            if (stroke.size() >= 2)
-                img.draw_strokes.push_back(std::move(stroke));
+            // Color saturation (vivid > grey)
+            int maxc = std::max({raw[i], raw[i+1], raw[i+2]});
+            int minc = std::min({raw[i], raw[i+1], raw[i+2]});
+            float sat = (float)(maxc - minc) / 255.0f;
 
-            if (img.draw_strokes.size() >= 5000) goto detect_done;
+            // Darkness (0 = white, 1 = pure black)
+            float dark = 1.0f - (raw[i] + raw[i+1] + raw[i+2]) / (3.0f * 255.0f);
+
+            // Edge factor — strongly boosts boundary pixels
+            float edge_f = std::min(max_grad / 25.0f, 5.0f);
+
+            // Base: every content pixel gets fill coverage proportional to saturation
+            float w_val = 0.5f + sat * 0.8f + edge_f * 1.5f;
+
+            // Outline boost: dark pixel at a hard color edge = cartoon outline.
+            // These are the highest-priority pixels for character recognition.
+            if (dark > 0.60f && max_grad > 20.0f)
+                w_val *= 3.5f;
+
+            wmap[y * w + x] = w_val;
         }
     }
-    detect_done:
-    SDL_Log("Auto-detect: %d stroke(s) from color edges (thin-line aware)",
-            (int)img.draw_strokes.size());
+
+    if (content_px == 0) { SDL_Log("Auto place: no content pixels found"); return; }
+
+    // ── Build CDF for O(log n) weighted sampling ──────────────────────────────
+    std::vector<std::pair<float,int>> cdf;   // (cumulative_weight, pixel_index)
+    cdf.reserve((size_t)content_px);
+    float cum = 0.0f;
+    for (int i = 0; i < w * h; ++i) {
+        if (wmap[i] <= 0.0f) continue;
+        cum += wmap[i];
+        cdf.push_back({ cum, i });
+    }
+    if (cdf.empty() || cum <= 0.0f) return;
+
+    // ── Poisson disk grid ─────────────────────────────────────────────────────
+    // cell_size = min_dist / sqrt(2) → only need 5×5 cell neighbourhood check.
+    float min_dist  = sqrtf((float)content_px / (float)N) * 0.65f;
+    min_dist        = std::max(min_dist, 1.0f);
+    float cell_sz   = min_dist / 1.4142f;
+    int   gw        = (int)ceilf((float)w / cell_sz) + 2;
+    int   gh        = (int)ceilf((float)h / cell_sz) + 2;
+    std::vector<int> grid(gw * gh, -1);   // -1 = empty; else = pixel index
+
+    auto to_cell = [&](float cx, float cy) {
+        return std::clamp((int)(cy / cell_sz), 0, gh-1) * gw
+             + std::clamp((int)(cx / cell_sz), 0, gw-1);
+    };
+
+    auto too_close = [&](int ix, int iy) -> bool {
+        int gx = (int)((float)ix / cell_sz);
+        int gy = (int)((float)iy / cell_sz);
+        float md2 = min_dist * min_dist;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                int cx2 = gx+dx, cy2 = gy+dy;
+                if (cx2<0||cy2<0||cx2>=gw||cy2>=gh) continue;
+                int idx = grid[cy2*gw+cx2];
+                if (idx < 0) continue;
+                float ddx = (float)(ix - idx%w);
+                float ddy = (float)(iy - idx/w);
+                if (ddx*ddx + ddy*ddy < md2) return true;
+            }
+        }
+        return false;
+    };
+
+    // Fast LCG — deterministic, no stdlib dependency
+    uint32_t rng = 0xDEADBEEFu;
+    auto randf = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (float)(rng >> 8) * (1.0f / (float)(1 << 24));
+    };
+
+    // ── Sampling loop ─────────────────────────────────────────────────────────
+    auto try_place = [&](int max_tries, int target) -> int {
+        int placed = 0;
+        for (int att = 0; att < max_tries && placed < target; ++att) {
+            // Weighted random pick via binary search on CDF
+            float rv = randf() * cum;
+            auto it = std::lower_bound(cdf.begin(), cdf.end(),
+                                       std::make_pair(rv, 0),
+                                       [](auto& a, auto& b){ return a.first < b.first; });
+            if (it == cdf.end()) it = std::prev(cdf.end());
+            int pidx = it->second;
+            int px_i = pidx % w, py_i = pidx / w;
+
+            if (too_close(px_i, py_i)) continue;
+
+            grid[to_cell((float)px_i, (float)py_i)] = pidx;
+            ImU32 col = sample_nearby_color(img, (float)px_i, (float)py_i);
+            img.pts.push_back({ (float)px_i, (float)py_i, app.active_cls, col });
+            ++placed;
+        }
+        return placed;
+    };
+
+    int placed = try_place(N * 40, N);
+
+    // Fallback: relax spacing if too sparse (small/simple image with few content pixels)
+    if (placed < N) {
+        min_dist *= 0.55f;
+        cell_sz   = min_dist / 1.4142f;
+        gw = (int)ceilf((float)w / cell_sz) + 2;
+        gh = (int)ceilf((float)h / cell_sz) + 2;
+        grid.assign(gw * gh, -1);
+        for (auto& pt : img.pts) {
+            int gc = to_cell(pt.x, pt.y);
+            if (gc >= 0 && gc < (int)grid.size())
+                grid[gc] = (int)pt.y * w + (int)pt.x;
+        }
+        placed += try_place((N - placed) * 30, N - placed);
+    }
+
+    app.selected_pt = -1;
+    SDL_Log("Auto place drones: %d / %d placed (min_dist=%.1fpx, content=%lld px)",
+            placed, N, min_dist, content_px);
 }
 
 // ── Eraser ────────────────────────────────────────────────────────────────────
@@ -881,15 +926,21 @@ static void draw_panel_annotations(App& app) {
         ImGui::TextDisabled("Z / RMB = undo stroke  |  Enter = apply");
         ImGui::Spacing();
 
-        // ── Auto Detect ──────────────────────────────────────────────────────
+        // ── Auto Place ────────────────────────────────────────────────────────
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 70,  55, 140, 255));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 95,  75, 185, 255));
-        if (ImGui::Button("Auto Detect Perimeter", ImVec2(-1, 0)))
-            auto_detect_perimeter(app);
+        if (ImGui::Button("Auto Place Drones (N)", ImVec2(-1, 0)))
+            auto_place_drones(app);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Traces the outline of all non-white content\n"
-                              "in the image and adds it as draw marks.\n"
-                              "Replaces any existing marks.");
+            ImGui::SetTooltip(
+                "Places N annotation points directly onto the image\n"
+                "using importance-weighted sampling:\n"
+                " • Black outlines get the most drones\n"
+                " • Color region boundaries get extra drones\n"
+                " • Interior fills get proportional coverage\n"
+                " • White/transparent background is skipped\n"
+                " • Minimum spacing ensures no drones stack\n\n"
+                "Adjust N in the slider above, then click.");
         ImGui::PopStyleColor(2);
         ImGui::Spacing();
 
