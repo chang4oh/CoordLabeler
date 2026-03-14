@@ -105,7 +105,9 @@ struct App {
     bool draw_is_drawing  = false;  // LMB currently held and painting a stroke
     bool eraser_mode      = false;  // LMB erases stroke points instead of drawing
     int  eraser_radius_px = 20;     // screen-pixel radius of the eraser circle
-    int  dist_perimeter_n = 64;     // N points to distribute across all strokes on Apply
+    int  dist_perimeter_n = 64;     // N total drones for auto-place
+    bool auto_infill      = false;  // also place drones inside color regions (not just edges)
+    int  fill_pct         = 25;     // % of N allocated to fill when auto_infill is on
 
     // Filesystem — CSV is anchored to launch directory unless stem is absolute
     std::string base_path;  // executable directory — CSV always written here
@@ -384,6 +386,9 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
         SDL_Log("Loaded %d point(s) from CSV for %s", (int)entry.pts.size(), target.c_str());
 }
 
+// Forward declaration — defined after commit_draw_strokes
+static ImU32 drone_color(const ImageEntry& img, int px, int py);
+
 // ── Stroke commit ─────────────────────────────────────────────────────────────
 // Arc-length distribute N points across ALL freehand strokes for the current image.
 // Points are placed exactly on the stroke path, color sampled per-point.
@@ -427,8 +432,8 @@ static void commit_draw_strokes(App& app) {
         alpha = std::clamp(alpha, 0.0f, 1.0f);
         float px = segs[lo].a.x + alpha * (segs[lo].b.x - segs[lo].a.x);
         float py = segs[lo].a.y + alpha * (segs[lo].b.y - segs[lo].a.y);
-        ImU32 col = sample_nearby_color(img, px, py);
-        // Skip near-white / background pixels (r,g,b all ≥ 200 = no real content)
+        ImU32 col = drone_color(img, (int)roundf(px), (int)roundf(py));
+        // Skip pure-background points (drone_color returns grey fallback for bg)
         uint8_t r = (col >>  0) & 0xFF;
         uint8_t g = (col >>  8) & 0xFF;
         uint8_t b = (col >> 16) & 0xFF;
@@ -460,96 +465,161 @@ static void commit_draw_strokes(App& app) {
 //
 // Poisson disk constraint ensures drones are never stacked — minimum spacing is
 // derived from the content area so N drones cover the whole figure evenly.
+// ── Color helper: resolve display color for a drone ───────────────────────────
+// Dark/black pixels become the color of the nearest non-black colored neighbor.
+// This way a drone sitting on a cartoon outline shows the hue it's defining,
+// which is visible against a dark sky.
+static ImU32 drone_color(const ImageEntry& img, int px, int py) {
+    const uint8_t* raw = img.pixels.data();
+    int i = (py * img.w + px) * 4;
+    uint8_t r = raw[i], g = raw[i+1], b = raw[i+2];
+
+    bool is_dark = (r < 80 && g < 80 && b < 80);
+    bool is_bg   = (r > 230 && g > 230 && b > 230) || raw[i+3] < 10;
+    if (!is_dark && !is_bg) return IM_COL32(r, g, b, 255);
+
+    // Expanding ring search for nearest non-black non-bg colored pixel
+    for (int rad = 1; rad <= 24; ++rad) {
+        for (int dy = -rad; dy <= rad; ++dy) {
+            for (int dx = -rad; dx <= rad; ++dx) {
+                if (std::abs(dx) != rad && std::abs(dy) != rad) continue; // ring only
+                int nx = px + dx, ny = py + dy;
+                if (nx < 0 || ny < 0 || nx >= img.w || ny >= img.h) continue;
+                int ni = (ny * img.w + nx) * 4;
+                uint8_t nr = raw[ni], ng = raw[ni+1], nb = raw[ni+2];
+                if (raw[ni+3] < 10) continue;               // transparent
+                if (nr > 230 && ng > 230 && nb > 230) continue; // background white
+                if (nr < 80  && ng < 80  && nb < 80)  continue; // still dark
+                return IM_COL32(nr, ng, nb, 255);
+            }
+        }
+    }
+    // Nothing found — keep actual color (still better than silent skip)
+    return IM_COL32(r, g, b, 255);
+}
+
+// ── Auto-place drones: two-pool importance-weighted Poisson disk sampling ─────
+//
+// Pixel classification:
+//   edge pixel — any content pixel adjacent to background OR a significantly
+//                different color (≥35 Euclidean) OR that is itself near-black
+//                at a hard gradient edge. These form the perimeter pool.
+//   fill pixel — all other content pixels (non-bg, not on a boundary).
+//                Used only when auto_infill is enabled.
+//
+// Budget:
+//   infill OFF → all N go to perimeter pool
+//   infill ON  → N*(100-fill_pct)% to perimeter, N*fill_pct% to fill
+//
+// Poisson disk constraint enforced across both passes so drones never stack.
+// Dark outline pixels get the color of the nearest surrounding colored region.
 static void auto_place_drones(App& app) {
     if (app.cur < 0 || app.images.empty()) return;
     auto& img = app.images[app.cur];
     if (img.pixels.empty()) return;
 
-    const int   w   = img.w, h = img.h;
-    const uint8_t* raw = img.pixels.data();   // RGBA, row-major
-    const int   N   = std::max(1, app.dist_perimeter_n);
+    const int      w   = img.w, h = img.h;
+    const uint8_t* raw = img.pixels.data();
+    const int      N   = std::max(1, app.dist_perimeter_n);
 
-    // ── Build importance weight map ───────────────────────────────────────────
-    std::vector<float> wmap(w * h, 0.0f);
-    long long content_px = 0;
+    auto is_bg_px = [&](int x, int y) -> bool {
+        if (x < 0 || y < 0 || x >= w || y >= h) return true;
+        int i = (y * w + x) * 4;
+        return raw[i+3] < 10 || (raw[i] > 230 && raw[i+1] > 230 && raw[i+2] > 230);
+    };
 
     static const int DX4[] = {1,-1, 0, 0};
     static const int DY4[] = {0, 0, 1,-1};
 
+    // ── Build two weight maps ─────────────────────────────────────────────────
+    std::vector<float> edge_w(w * h, 0.0f);   // perimeter / boundary pixels
+    std::vector<float> fill_w(w * h, 0.0f);   // interior fill pixels
+
+    long long edge_px = 0, fill_px = 0;
+
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             int i = (y * w + x) * 4;
+            if (is_bg_px(x, y)) continue;
 
-            // Skip transparent
-            if (raw[i+3] < 10) continue;
-            // Skip near-white background (all channels > 230)
-            if (raw[i] > 230 && raw[i+1] > 230 && raw[i+2] > 230) continue;
+            uint8_t r = raw[i], g = raw[i+1], b = raw[i+2];
 
-            ++content_px;
-
-            // Max color distance to any valid 4-neighbor
+            // Max color gradient to any 4-neighbor
             float max_grad = 0.0f;
+            bool  touches_bg = false;
             for (int d = 0; d < 4; ++d) {
                 int nx = x + DX4[d], ny = y + DY4[d];
-                if (nx < 0 || ny < 0 || nx >= w || ny >= h) {
-                    max_grad = 255.0f; continue;  // image boundary = hard edge
-                }
+                if (is_bg_px(nx, ny)) { max_grad = 255.0f; touches_bg = true; continue; }
                 int ni = (ny * w + nx) * 4;
-                if (raw[ni+3] < 10 || (raw[ni]>230&&raw[ni+1]>230&&raw[ni+2]>230)) {
-                    max_grad = 255.0f; continue;  // neighbor is background = hard edge
-                }
-                float dr = (float)raw[i]   - raw[ni];
-                float dg = (float)raw[i+1] - raw[ni+1];
-                float db = (float)raw[i+2] - raw[ni+2];
-                max_grad = std::max(max_grad, sqrtf(dr*dr + dg*dg + db*db));
+                float dr = (float)r - raw[ni];
+                float dg = (float)g - raw[ni+1];
+                float db = (float)b - raw[ni+2];
+                float dist = sqrtf(dr*dr + dg*dg + db*db);
+                if (dist > max_grad) max_grad = dist;
             }
 
-            // Color saturation (vivid > grey)
-            int maxc = std::max({raw[i], raw[i+1], raw[i+2]});
-            int minc = std::min({raw[i], raw[i+1], raw[i+2]});
-            float sat = (float)(maxc - minc) / 255.0f;
+            bool is_dark    = (r < 80 && g < 80 && b < 80);
+            bool is_edge    = touches_bg || (max_grad > 35.0f);
+            bool is_outline = is_dark && (max_grad > 18.0f); // dark pixel at a hard edge
 
-            // Darkness (0 = white, 1 = pure black)
-            float dark = 1.0f - (raw[i] + raw[i+1] + raw[i+2]) / (3.0f * 255.0f);
-
-            // Edge factor — strongly boosts boundary pixels
-            float edge_f = std::min(max_grad / 25.0f, 5.0f);
-
-            // Base: every content pixel gets fill coverage proportional to saturation
-            float w_val = 0.5f + sat * 0.8f + edge_f * 1.5f;
-
-            // Outline boost: dark pixel at a hard color edge = cartoon outline.
-            // These are the highest-priority pixels for character recognition.
-            if (dark > 0.60f && max_grad > 20.0f)
-                w_val *= 3.5f;
-
-            wmap[y * w + x] = w_val;
+            if (is_edge || is_outline) {
+                // Edge weight: outline pixels at hard edges get highest priority
+                float w_val = 1.0f + (max_grad / 40.0f);   // 1.0 – ~7.4 from gradient
+                if (is_outline)    w_val *= 2.5f;           // strong boost for outlines
+                if (touches_bg)    w_val *= 1.4f;           // outer silhouette matters most
+                edge_w[y * w + x] = w_val;
+                ++edge_px;
+            } else {
+                // Fill weight: proportional to color saturation so vivid regions
+                // get denser coverage than dull/grey areas
+                int maxc = std::max({r, g, b});
+                int minc = std::min({r, g, b});
+                float sat = (float)(maxc - minc) / 255.0f;
+                fill_w[y * w + x] = 0.3f + sat * 0.7f;
+                ++fill_px;
+            }
         }
     }
 
-    if (content_px == 0) { SDL_Log("Auto place: no content pixels found"); return; }
+    if (edge_px == 0 && fill_px == 0) { SDL_Log("Auto place: no content found"); return; }
 
-    // ── Build CDF for O(log n) weighted sampling ──────────────────────────────
-    std::vector<std::pair<float,int>> cdf;   // (cumulative_weight, pixel_index)
-    cdf.reserve((size_t)content_px);
-    float cum = 0.0f;
-    for (int i = 0; i < w * h; ++i) {
-        if (wmap[i] <= 0.0f) continue;
-        cum += wmap[i];
-        cdf.push_back({ cum, i });
+    // ── Budget split ──────────────────────────────────────────────────────────
+    int N_edge = N;
+    int N_fill = 0;
+    if (app.auto_infill && fill_px > 0) {
+        int fp = std::clamp(app.fill_pct, 5, 80);
+        N_fill = std::max(1, N * fp / 100);
+        N_edge = N - N_fill;
     }
-    if (cdf.empty() || cum <= 0.0f) return;
+    N_edge = std::max(1, N_edge);
 
-    // ── Poisson disk grid ─────────────────────────────────────────────────────
-    // cell_size = min_dist / sqrt(2) → only need 5×5 cell neighbourhood check.
-    float min_dist  = sqrtf((float)content_px / (float)N) * 0.65f;
-    min_dist        = std::max(min_dist, 1.0f);
-    float cell_sz   = min_dist / 1.4142f;
-    int   gw        = (int)ceilf((float)w / cell_sz) + 2;
-    int   gh        = (int)ceilf((float)h / cell_sz) + 2;
-    std::vector<int> grid(gw * gh, -1);   // -1 = empty; else = pixel index
+    // ── CDF builder ──────────────────────────────────────────────────────────
+    auto build_cdf = [&](const std::vector<float>& wmap)
+        -> std::pair<std::vector<std::pair<float,int>>, float>
+    {
+        std::vector<std::pair<float,int>> cdf;
+        float cum = 0.0f;
+        for (int i = 0; i < w * h; ++i) {
+            if (wmap[i] <= 0.0f) continue;
+            cum += wmap[i];
+            cdf.push_back({ cum, i });
+        }
+        return { std::move(cdf), cum };
+    };
 
-    auto to_cell = [&](float cx, float cy) {
+    auto [ecdf, ecum] = build_cdf(edge_w);
+    auto [fcdf, fcum] = build_cdf(fill_w);
+
+    // ── Poisson disk grid (shared between both passes) ────────────────────────
+    long long total_content = edge_px + fill_px;
+    float min_dist = sqrtf((float)total_content / (float)N) * 0.60f;
+    min_dist       = std::max(min_dist, 1.0f);
+    float cell_sz  = min_dist / 1.4142f;
+    int   gw       = (int)ceilf((float)w / cell_sz) + 2;
+    int   gh       = (int)ceilf((float)h / cell_sz) + 2;
+    std::vector<int> grid(gw * gh, -1);
+
+    auto to_cell = [&](float cx, float cy) -> int {
         return std::clamp((int)(cy / cell_sz), 0, gh-1) * gw
              + std::clamp((int)(cx / cell_sz), 0, gw-1);
     };
@@ -558,32 +628,33 @@ static void auto_place_drones(App& app) {
         int gx = (int)((float)ix / cell_sz);
         int gy = (int)((float)iy / cell_sz);
         float md2 = min_dist * min_dist;
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -2; dx <= 2; ++dx) {
-                int cx2 = gx+dx, cy2 = gy+dy;
+        for (int dy2 = -2; dy2 <= 2; ++dy2) {
+            for (int dx2 = -2; dx2 <= 2; ++dx2) {
+                int cx2 = gx+dx2, cy2 = gy+dy2;
                 if (cx2<0||cy2<0||cx2>=gw||cy2>=gh) continue;
                 int idx = grid[cy2*gw+cx2];
                 if (idx < 0) continue;
-                float ddx = (float)(ix - idx%w);
-                float ddy = (float)(iy - idx/w);
+                float ddx = (float)(ix - idx % w);
+                float ddy = (float)(iy - idx / w);
                 if (ddx*ddx + ddy*ddy < md2) return true;
             }
         }
         return false;
     };
 
-    // Fast LCG — deterministic, no stdlib dependency
     uint32_t rng = 0xDEADBEEFu;
     auto randf = [&]() -> float {
         rng = rng * 1664525u + 1013904223u;
         return (float)(rng >> 8) * (1.0f / (float)(1 << 24));
     };
 
-    // ── Sampling loop ─────────────────────────────────────────────────────────
-    auto try_place = [&](int max_tries, int target) -> int {
+    auto try_place_from = [&](
+        const std::vector<std::pair<float,int>>& cdf,
+        float cum, int target, int max_tries) -> int
+    {
+        if (cdf.empty() || cum <= 0.0f || target <= 0) return 0;
         int placed = 0;
         for (int att = 0; att < max_tries && placed < target; ++att) {
-            // Weighted random pick via binary search on CDF
             float rv = randf() * cum;
             auto it = std::lower_bound(cdf.begin(), cdf.end(),
                                        std::make_pair(rv, 0),
@@ -591,23 +662,22 @@ static void auto_place_drones(App& app) {
             if (it == cdf.end()) it = std::prev(cdf.end());
             int pidx = it->second;
             int px_i = pidx % w, py_i = pidx / w;
-
             if (too_close(px_i, py_i)) continue;
-
             grid[to_cell((float)px_i, (float)py_i)] = pidx;
-            ImU32 col = sample_nearby_color(img, (float)px_i, (float)py_i);
+            ImU32 col = drone_color(img, px_i, py_i);
             img.pts.push_back({ (float)px_i, (float)py_i, app.active_cls, col });
             ++placed;
         }
         return placed;
     };
 
-    int placed = try_place(N * 40, N);
+    // ── Pass 1: perimeter / edge drones ──────────────────────────────────────
+    int ep = try_place_from(ecdf, ecum, N_edge, N_edge * 50);
 
-    // Fallback: relax spacing if too sparse (small/simple image with few content pixels)
-    if (placed < N) {
-        min_dist *= 0.55f;
-        cell_sz   = min_dist / 1.4142f;
+    // Fallback: relax spacing if not enough edge pixels to place N_edge
+    if (ep < N_edge && !ecdf.empty()) {
+        float min_dist2 = min_dist * 0.55f;
+        cell_sz  = min_dist2 / 1.4142f;
         gw = (int)ceilf((float)w / cell_sz) + 2;
         gh = (int)ceilf((float)h / cell_sz) + 2;
         grid.assign(gw * gh, -1);
@@ -616,12 +686,15 @@ static void auto_place_drones(App& app) {
             if (gc >= 0 && gc < (int)grid.size())
                 grid[gc] = (int)pt.y * w + (int)pt.x;
         }
-        placed += try_place((N - placed) * 30, N - placed);
+        ep += try_place_from(ecdf, ecum, N_edge - ep, (N_edge - ep) * 30);
     }
 
+    // ── Pass 2: interior fill drones (optional) ───────────────────────────────
+    int fp = try_place_from(fcdf, fcum, N_fill, N_fill * 50);
+
     app.selected_pt = -1;
-    SDL_Log("Auto place drones: %d / %d placed (min_dist=%.1fpx, content=%lld px)",
-            placed, N, min_dist, content_px);
+    SDL_Log("Auto place: %d perimeter + %d fill = %d total  (min_dist=%.1fpx)",
+            ep, fp, ep + fp, min_dist);
 }
 
 // ── Eraser ────────────────────────────────────────────────────────────────────
@@ -897,7 +970,7 @@ static void draw_panel_annotations(App& app) {
 
     bool no_image = (app.cur < 0 || app.images.empty());
 
-    // N slider — always visible, usable before/during/after drawing
+    // N slider — always visible
     ImGui::Text("Points (N)");
     float slider_w = ImGui::GetContentRegionAvail().x - 60.0f;
     ImGui::SetNextItemWidth(slider_w > 40 ? slider_w : 40);
@@ -906,6 +979,21 @@ static void draw_panel_annotations(App& app) {
     ImGui::SetNextItemWidth(-1);
     ImGui::InputInt("##perimN", &app.dist_perimeter_n, 0, 0);
     app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 4096);
+
+    // Infill toggle + fill % slider (only when infill is on)
+    ImGui::Checkbox("Include fill drones", &app.auto_infill);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("When on: part of N is placed inside color regions.\n"
+                          "When off: all N go to edges, outlines, and borders.");
+    if (app.auto_infill) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderInt("Fill %##fp", &app.fill_pct, 5, 80);
+        app.fill_pct = std::clamp(app.fill_pct, 5, 80);
+        int n_edge = app.dist_perimeter_n * (100 - app.fill_pct) / 100;
+        int n_fill = app.dist_perimeter_n - n_edge;
+        ImGui::TextDisabled("  %d perimeter  +  %d fill", n_edge, n_fill);
+    }
     ImGui::Spacing();
 
     // Stroke state for current image
@@ -933,14 +1021,19 @@ static void draw_panel_annotations(App& app) {
             auto_place_drones(app);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip(
-                "Places N annotation points directly onto the image\n"
-                "using importance-weighted sampling:\n"
-                " • Black outlines get the most drones\n"
-                " • Color region boundaries get extra drones\n"
-                " • Interior fills get proportional coverage\n"
-                " • White/transparent background is skipped\n"
-                " • Minimum spacing ensures no drones stack\n\n"
-                "Adjust N in the slider above, then click.");
+                "Places N drones using two-pool importance sampling:\n\n"
+                "PERIMETER (always, high priority):\n"
+                " • Outer silhouette edge\n"
+                " • Color-region boundaries (blue→sand, etc.)\n"
+                " • Cartoon black outline pixels\n"
+                "   (positioned on outline, colored from\n"
+                "    the nearest surrounding region)\n\n"
+                "FILL (optional, enable checkbox):\n"
+                " • Interior of each color region\n"
+                " • Density proportional to saturation\n\n"
+                "All drones maintain minimum spacing.\n"
+                "No black coordinates — outline drones\n"
+                "borrow the color of what they outline.");
         ImGui::PopStyleColor(2);
         ImGui::Spacing();
 
