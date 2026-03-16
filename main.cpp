@@ -48,8 +48,6 @@ struct ImageEntry {
     SDL_Texture*            tex    = nullptr;
     std::vector<uint8_t>    pixels; // raw RGBA, row-major, always kept for sampling
     std::vector<AnnotPoint> pts;
-    // Freehand draw marks — visible only while draw mode is active, never exported
-    std::vector<std::vector<ImVec2>> draw_strokes;
 };
 
 struct App {
@@ -106,19 +104,12 @@ struct App {
     // Multi-image selection for batch operations
     std::vector<bool> img_selected;  // one entry per image, synced by add/remove_image
 
-    // ── Freehand draw mode ────────────────────────────────────────────────────
-    // Strokes are stored per-image (ImageEntry::draw_strokes).
-    // They are visible on the canvas only while draw_mode_active is true.
-    bool draw_mode_active = false;
-    bool draw_is_drawing  = false;  // LMB currently held and painting a stroke
-    bool eraser_mode      = false;  // LMB erases stroke points instead of drawing
-    int  eraser_radius_px = 20;     // screen-pixel radius of the eraser circle
-    int  dist_perimeter_n = 200;    // N total drones for auto-place
-    bool auto_infill      = false;  // also place drones inside color regions
-    int  fill_pct         = 20;     // % of N allocated to fill when auto_infill is on
+    // ── Auto-place settings ───────────────────────────────────────────────────
+    int  dist_perimeter_n = 200;  // total drones N
+    int  sil_pct          = 70;   // % of N for silhouette; inner edges get (100-sil_pct)%
 
-    // Filesystem — CSV is anchored to export_dir (or base_path) unless stem is absolute
-    std::string base_path;  // executable directory — fallback CSV location
+    // Filesystem — CSV anchored to export_dir (or base_path) unless stem is absolute
+    std::string base_path;
 };
 
 // ── Pixel sampling ────────────────────────────────────────────────────────────
@@ -460,134 +451,84 @@ static void apply_csv_to_images(App& app, const std::string& csv_path) {
     SDL_Log("Loaded CSV '%s': %d point(s) matched to loaded images", csv_path.c_str(), total);
 }
 
-// Forward declaration — defined after commit_draw_strokes
-static ImU32 drone_color(const ImageEntry& img, int px, int py);
-
-// ── Stroke commit ─────────────────────────────────────────────────────────────
-// Arc-length distribute N points across ALL freehand strokes for the current image.
-// Points are placed exactly on the stroke path, color sampled per-point.
-// Strokes are cleared after commit.
-static void commit_draw_strokes(App& app) {
-    if (app.cur < 0 || app.images.empty()) return;
-    auto& img = app.images[app.cur];
-    if (img.draw_strokes.empty()) return;
-
-    // Build a flat list of directed segments with cumulative arc-length offsets
-    struct Seg { ImVec2 a, b; float arc_start; };
-    std::vector<Seg> segs;
-    float total_len = 0.0f;
-
-    for (const auto& stroke : img.draw_strokes) {
-        for (int i = 0; i + 1 < (int)stroke.size(); ++i) {
-            float len = std::hypotf(stroke[i+1].x - stroke[i].x,
-                                    stroke[i+1].y - stroke[i].y);
-            if (len < 0.1f) continue;
-            segs.push_back({ stroke[i], stroke[i+1], total_len });
-            total_len += len;
-        }
-    }
-
-    if (segs.empty() || total_len < 1.0f) return;
-
-    int n = std::max(1, app.dist_perimeter_n);
-    float step = total_len / (float)n;
-    int placed = 0;
-
-    for (int k = 0; k < n; ++k) {
-        float t = k * step;
-        int lo = 0, hi = (int)segs.size() - 1;
-        while (lo < hi) {
-            int mid = (lo + hi + 1) / 2;
-            if (segs[mid].arc_start <= t) lo = mid; else hi = mid - 1;
-        }
-        float seg_len = std::hypotf(segs[lo].b.x - segs[lo].a.x,
-                                    segs[lo].b.y - segs[lo].a.y);
-        float alpha = (seg_len > 1e-7f) ? (t - segs[lo].arc_start) / seg_len : 0.0f;
-        alpha = std::clamp(alpha, 0.0f, 1.0f);
-        float px = segs[lo].a.x + alpha * (segs[lo].b.x - segs[lo].a.x);
-        float py = segs[lo].a.y + alpha * (segs[lo].b.y - segs[lo].a.y);
-        ImU32 col = drone_color(img, (int)roundf(px), (int)roundf(py));
-        // Skip pure-background points (drone_color returns grey fallback for bg)
-        uint8_t r = (col >>  0) & 0xFF;
-        uint8_t g = (col >>  8) & 0xFF;
-        uint8_t b = (col >> 16) & 0xFF;
-        if (r >= 200 && g >= 200 && b >= 200) continue;
-        img.pts.push_back({ px, py, app.active_cls, col });
-        ++placed;
-    }
-
-    // Strokes are intentionally kept — user can re-apply with a different N or keep editing.
-    app.selected_pt = -1;
-    SDL_Log("Apply: %d candidate(s) → %d placed (white pixels skipped)", n, placed);
-}
-
-
-
-// ── Auto-detect perimeter ─────────────────────────────────────────────────────
-// Scans the image for edge pixels (non-background touching background), then
-// chains them into ordered strokes via an 8-connected greedy walk.
-// "Background" = fully/near-transparent OR all channels ≥ 200 (white).
-// Replaces any existing strokes for the current image.
-// ── Auto-place drones: importance-weighted Poisson disk sampling ──────────────
-// Directly places N annotation points — no intermediate strokes.
-//
-// Weight model (per pixel):
-//   0                  — transparent or near-white background
-//   base               — interior content pixel (saturation-weighted for color fills)
-//   base × edge_boost  — near a color boundary (important for shape definition)
-//   × outline_boost    — dark + strong edge = cartoon black outline (highest priority)
-//
-// Poisson disk constraint ensures drones are never stacked — minimum spacing is
-// derived from the content area so N drones cover the whole figure evenly.
-// ── Color helper: resolve display color for a drone ───────────────────────────
-// Dark/black pixels become the color of the nearest non-black colored neighbor.
-// This way a drone sitting on a cartoon outline shows the hue it's defining,
-// which is visible against a dark sky.
-static ImU32 drone_color(const ImageEntry& img, int px, int py) {
+// ── Color resolution for drone display ───────────────────────────────────────
+// Drones must be visible in a dark sky, so black/very-dark pixels are resolved
+// to the nearest surrounding colored (non-dark, non-background) pixel.
+// For a pixel that touches background (silhouette), we walk inward first so the
+// drone shows the body color it belongs to.  Fallback: expanding ring search.
+static ImU32 drone_color(const ImageEntry& img, int px, int py,
+                          float bg_r, float bg_g, float bg_b,
+                          bool has_alpha, float bg_tol2)
+{
     const uint8_t* raw = img.pixels.data();
-    int i = (py * img.w + px) * 4;
-    uint8_t r = raw[i], g = raw[i+1], b = raw[i+2];
+    const int w = img.w, h = img.h;
 
-    bool is_dark = (r < 80 && g < 80 && b < 80);
-    bool is_bg   = (r > 230 && g > 230 && b > 230) || raw[i+3] < 10;
-    if (!is_dark && !is_bg) return IM_COL32(r, g, b, 255);
+    auto is_bg_pt = [&](int x, int y) -> bool {
+        if (x < 0 || y < 0 || x >= w || y >= h) return true;
+        int i = (y * w + x) * 4;
+        if (has_alpha) return raw[i+3] < 10;
+        float dr = raw[i] - bg_r, dg = raw[i+1] - bg_g, db = raw[i+2] - bg_b;
+        return dr*dr + dg*dg + db*db < bg_tol2;
+    };
 
-    // Expanding ring search for nearest non-black non-bg colored pixel
-    for (int rad = 1; rad <= 24; ++rad) {
+    auto is_colored = [&](int x, int y) -> bool {
+        if (is_bg_pt(x, y)) return false;
+        int i = (y * w + x) * 4;
+        // Must not be dark (all channels < 70) — dark pixels are separators
+        return !(raw[i] < 70 && raw[i+1] < 70 && raw[i+2] < 70);
+    };
+
+    // If this pixel is already colored, return it directly
+    if (is_colored(px, py)) {
+        int i = (py * w + px) * 4;
+        return IM_COL32(raw[i], raw[i+1], raw[i+2], 255);
+    }
+
+    // Search outward: prefer content pixels over bg, prefer lighter/more-saturated
+    ImU32   best_col = IM_COL32(180, 180, 180, 255);
+    float   best_score = -1.0f;
+    bool    found = false;
+
+    for (int rad = 1; rad <= 32 && !found; ++rad) {
         for (int dy = -rad; dy <= rad; ++dy) {
             for (int dx = -rad; dx <= rad; ++dx) {
-                if (std::abs(dx) != rad && std::abs(dy) != rad) continue; // ring only
+                if (std::abs(dx) != rad && std::abs(dy) != rad) continue;
                 int nx = px + dx, ny = py + dy;
-                if (nx < 0 || ny < 0 || nx >= img.w || ny >= img.h) continue;
-                int ni = (ny * img.w + nx) * 4;
+                if (!is_colored(nx, ny)) continue;
+                int ni = (ny * w + nx) * 4;
                 uint8_t nr = raw[ni], ng = raw[ni+1], nb = raw[ni+2];
-                if (raw[ni+3] < 10) continue;               // transparent
-                if (nr > 230 && ng > 230 && nb > 230) continue; // background white
-                if (nr < 80  && ng < 80  && nb < 80)  continue; // still dark
-                return IM_COL32(nr, ng, nb, 255);
+                // Score: prefer vivid + bright (visible in dark sky)
+                float sat = (float)(std::max({nr,ng,nb}) - std::min({nr,ng,nb})) / 255.0f;
+                float lum = (nr + ng + nb) / (3.0f * 255.0f);
+                float score = sat * 0.7f + lum * 0.3f;
+                if (score > best_score) {
+                    best_score = score;
+                    best_col   = IM_COL32(nr, ng, nb, 255);
+                    found = true; // will still check rest of ring for best score
+                }
             }
         }
+        if (found) break; // use best of the nearest ring
     }
-    // Nothing found — keep actual color (still better than silent skip)
-    return IM_COL32(r, g, b, 255);
+    return best_col;
 }
 
-// ── Auto-place drones: adaptive background + three-tier Poisson sampling ──────
-//
-// Background detection:
-//   PNG (any transparent pixel): background = alpha < 10
-//   JPEG (fully opaque): sample 6px border strip, compute mean → background =
-//     Euclidean distance from that mean < 45
-//
-// Pixel tiers:
-//   SILHOUETTE — content pixel whose 4-neighbor is background (outer boundary)
-//   INNER      — content pixel adjacent to a different-colored content pixel (≥28 dist)
-//   FILL       — all other content pixels
-//
-// Each tier uses its OWN Poisson min_dist derived from that tier's pixel count,
-// so the silhouette is always densely covered regardless of image size.
-// Passes share a combined set for mutual exclusion.
 
+
+// ── Auto-place drones: silhouette + inner-edge two-tier Poisson sampling ──────
+//
+// SILHOUETTE tier (sil_pct % of N):
+//   Pixels that directly touch background. Position stays on the boundary pixel,
+//   color resolves to nearest visible colored neighbor (shows body color on outline).
+//
+// INNER EDGE tier ((100-sil_pct) % of N):
+//   Pixels with a strong color gradient to a non-bg neighbor (threshold 40).
+//   When the boundary pixel itself is dark, the position is shifted to the
+//   lighter colored side so drones sit on the visible color region.
+//   This captures eye rings, belly/body separations, fin edges, etc.
+//
+// Both tiers use per-tier Poisson spacing → silhouette is always dense.
+// No fill drones — every drone is on a meaningful edge.
 static void auto_place_drones_for(App& app, int img_idx) {
     if (img_idx < 0 || img_idx >= (int)app.images.size()) return;
     auto& img = app.images[img_idx];
@@ -597,23 +538,18 @@ static void auto_place_drones_for(App& app, int img_idx) {
     const uint8_t* raw = img.pixels.data();
     const int      N   = std::max(1, app.dist_perimeter_n);
 
-    // ── Step 1: Background detection ─────────────────────────────────────────
-    // Check if image has meaningful transparency
+    // ── Background detection ──────────────────────────────────────────────────
     bool has_alpha = false;
     for (int i = 3; i < w * h * 4; i += 4)
         if (raw[i] < 200) { has_alpha = true; break; }
 
-    // For opaque images: estimate background from the 6px border
-    float bg_r = 0, bg_g = 0, bg_b = 0;
-    int   bg_n = 0;
+    float bg_r = 0, bg_g = 0, bg_b = 0; int bg_n = 0;
     if (!has_alpha) {
         int bord = std::min(6, std::min(w, h) / 4);
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                if (x >= bord && x < w - bord && y >= bord && y < h - bord) continue;
-                int i = (y * w + x) * 4;
-                bg_r += raw[i]; bg_g += raw[i+1]; bg_b += raw[i+2]; ++bg_n;
-            }
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            if (x >= bord && x < w-bord && y >= bord && y < h-bord) continue;
+            int i = (y*w+x)*4;
+            bg_r += raw[i]; bg_g += raw[i+1]; bg_b += raw[i+2]; ++bg_n;
         }
         if (bg_n > 0) { bg_r /= bg_n; bg_g /= bg_n; bg_b /= bg_n; }
     }
@@ -621,247 +557,215 @@ static void auto_place_drones_for(App& app, int img_idx) {
 
     auto is_bg = [&](int x, int y) -> bool {
         if (x < 0 || y < 0 || x >= w || y >= h) return true;
-        int i = (y * w + x) * 4;
+        int i = (y*w+x)*4;
         if (has_alpha) return raw[i+3] < 10;
-        float dr = raw[i] - bg_r, dg = raw[i+1] - bg_g, db = raw[i+2] - bg_b;
+        float dr = raw[i]-bg_r, dg = raw[i+1]-bg_g, db = raw[i+2]-bg_b;
         return dr*dr + dg*dg + db*db < BG_TOL2;
     };
 
-    // ── Step 2: Classify pixels into three tiers ──────────────────────────────
+    auto is_dark = [&](int x, int y) -> bool {
+        if (x < 0 || y < 0 || x >= w || y >= h) return false;
+        int i = (y*w+x)*4;
+        return raw[i] < 70 && raw[i+1] < 70 && raw[i+2] < 70;
+    };
+
+    // Luminance helper for choosing the lighter side of an edge
+    auto luminance = [&](int x, int y) -> float {
+        int i = (y*w+x)*4;
+        return (raw[i] + raw[i+1] + raw[i+2]) / (3.0f * 255.0f);
+    };
+
     static const int DX4[] = {1,-1, 0, 0};
     static const int DY4[] = {0, 0, 1,-1};
-    const float COLOR_EDGE2 = 28.0f * 28.0f;
 
-    // Pixel index lists per tier
-    std::vector<int> sil_idx, inn_idx, fil_idx;
+    // ── Build pixel pools ─────────────────────────────────────────────────────
+    // Each element is a pixel index. For inner edges, we store the LIGHTER side
+    // of the color boundary so drones land on colored regions, not dark outlines.
+    std::vector<int> sil_pool, inn_pool;
+    std::vector<bool> in_inn(w * h, false); // dedup inner pool
+
+    const float INNER_THRESH2 = 40.0f * 40.0f;
 
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             if (is_bg(x, y)) continue;
-            int i = (y * w + x) * 4;
+            int i = (y*w+x)*4;
 
-            bool touches_bg   = false;
-            float max_cdist2  = 0.0f;
+            bool touches_bg = false;
+            float max_cdist2 = 0.0f;
+            int   best_lighter_neighbor = -1; // for inner edges: lighter side index
+            float best_lum = luminance(x, y);
+
             for (int d = 0; d < 4; ++d) {
-                int nx = x + DX4[d], ny = y + DY4[d];
+                int nx = x+DX4[d], ny = y+DY4[d];
                 if (is_bg(nx, ny)) { touches_bg = true; continue; }
-                int ni = (ny * w + nx) * 4;
+                int ni = (ny*w+nx)*4;
                 float dr = (float)raw[i]  - raw[ni];
                 float dg = (float)raw[i+1]- raw[ni+1];
                 float db = (float)raw[i+2]- raw[ni+2];
                 float d2 = dr*dr + dg*dg + db*db;
-                if (d2 > max_cdist2) max_cdist2 = d2;
+                if (d2 > max_cdist2) {
+                    max_cdist2 = d2;
+                    // Track the lighter side (prefer non-dark neighbor)
+                    float nlum = luminance(nx, ny);
+                    bool neighbor_dark  = is_dark(nx, ny);
+                    bool self_dark      = is_dark(x, y);
+                    if (!neighbor_dark && (self_dark || nlum > best_lum)) {
+                        best_lighter_neighbor = ny*w + nx;
+                        best_lum = nlum;
+                    }
+                }
             }
 
-            int pidx = y * w + x;
-            if (touches_bg)
-                sil_idx.push_back(pidx);
-            else if (max_cdist2 >= COLOR_EDGE2)
-                inn_idx.push_back(pidx);
-            else
-                fil_idx.push_back(pidx);
+            if (touches_bg) {
+                sil_pool.push_back(y*w + x);
+            } else if (max_cdist2 >= INNER_THRESH2) {
+                // Place on the lighter side of the boundary when possible
+                int target_idx = (best_lighter_neighbor >= 0) ? best_lighter_neighbor : y*w+x;
+                if (!in_inn[target_idx]) {
+                    in_inn[target_idx] = true;
+                    inn_pool.push_back(target_idx);
+                }
+            }
         }
     }
 
-    if (sil_idx.empty() && inn_idx.empty() && fil_idx.empty()) {
-        SDL_Log("Auto place [%d]: no content found", img_idx); return;
+    if (sil_pool.empty() && inn_pool.empty()) {
+        SDL_Log("Auto place [%d]: no edge pixels found", img_idx); return;
     }
 
-    // ── Step 3: Budget split ──────────────────────────────────────────────────
-    int n_fil = 0;
-    if (app.auto_infill && !fil_idx.empty()) {
-        int fp = std::clamp(app.fill_pct, 5, 75);
-        n_fil = std::max(1, N * fp / 100);
-    }
-    int n_edge = N - n_fil;
-    // Split edge budget: 75% silhouette, 25% inner (adjust if one pool is tiny)
-    int n_sil = std::max(1, n_edge * 75 / 100);
-    int n_inn = n_edge - n_sil;
-    if (inn_idx.empty()) { n_sil += n_inn; n_inn = 0; }
-    if (sil_idx.empty()) { n_inn += n_sil; n_sil = 0; }
+    // ── Budget split ──────────────────────────────────────────────────────────
+    int sp = std::clamp(app.sil_pct, 10, 95);
+    int n_sil = std::max(1, N * sp / 100);
+    int n_inn = N - n_sil;
+    if (inn_pool.empty()) { n_sil = N; n_inn = 0; }
+    if (sil_pool.empty()) { n_inn = N; n_sil = 0; }
 
-    // ── Step 4: Shared all-points list for cross-tier exclusion ──────────────
-    // We rebuild the Poisson grid per tier with that tier's min_dist, but
-    // register previously placed points to prevent stacking across tiers.
-    struct PlacedPt { float x, y; };
-    std::vector<PlacedPt> all_placed;
+    // ── Shared placement list for cross-tier exclusion ────────────────────────
+    struct Placed { float x, y; };
+    std::vector<Placed> all_placed;
     all_placed.reserve(N);
 
     uint32_t rng = 0xABCD1234u;
     auto randf = [&]() -> float {
         rng = rng * 1664525u + 1013904223u;
-        return (float)(rng >> 8) * (1.0f / (float)(1 << 24));
+        return (float)(rng >> 8) * (1.0f / (float)(1<<24));
     };
 
+    // Place drones from a pool with per-tier Poisson spacing.
+    // dark_boost: extra weight for dark boundary pixels (they define outline shape).
     auto place_tier = [&](const std::vector<int>& pool, int budget,
-                          float weight_dark_boost) -> int
+                          float dark_boost) -> int
     {
         if (pool.empty() || budget <= 0) return 0;
 
-        // Per-tier min_dist — tight for silhouette, proportional for others
-        float md = sqrtf((float)pool.size() / (float)budget) * 0.75f;
-        md = std::max(md, 1.0f);
+        // Per-tier min_dist: tighter than global → silhouette fills completely
+        float md = sqrtf((float)pool.size() / (float)budget) * 0.70f;
+        md = std::max(md, 1.5f);
         float cs = md / 1.4142f;
-        int   gw2 = (int)ceilf((float)w / cs) + 2;
-        int   gh2 = (int)ceilf((float)h / cs) + 2;
+        int gw2  = (int)ceilf((float)w / cs) + 2;
+        int gh2  = (int)ceilf((float)h / cs) + 2;
         std::vector<int> grid(gw2 * gh2, -1);
 
         auto cell_of = [&](float cx, float cy) -> int {
-            return std::clamp((int)(cy / cs), 0, gh2-1) * gw2
-                 + std::clamp((int)(cx / cs), 0, gw2-1);
+            return std::clamp((int)(cy/cs), 0, gh2-1)*gw2
+                 + std::clamp((int)(cx/cs), 0, gw2-1);
         };
-
-        // Register already-placed points from previous tiers
+        // Register cross-tier points
         for (auto& pp : all_placed) {
             int c = cell_of(pp.x, pp.y);
-            if (c >= 0 && c < (int)grid.size()) grid[c] = 1;
+            if (c >= 0 && c < (int)grid.size()) grid[c] = INT_MAX;
         }
 
-        float md2 = md * md;
+        float md2 = md*md;
         auto too_close = [&](int ix, int iy) -> bool {
-            int gx = (int)((float)ix / cs);
-            int gy = (int)((float)iy / cs);
-            for (int dy2 = -2; dy2 <= 2; ++dy2) for (int dx2 = -2; dx2 <= 2; ++dx2) {
-                int cx2 = gx+dx2, cy2 = gy+dy2;
+            int gx = (int)((float)ix/cs), gy = (int)((float)iy/cs);
+            for (int dy2=-2; dy2<=2; ++dy2) for (int dx2=-2; dx2<=2; ++dx2) {
+                int cx2=gx+dx2, cy2=gy+dy2;
                 if (cx2<0||cy2<0||cx2>=gw2||cy2>=gh2) continue;
-                if (grid[cy2*gw2+cx2] < 0) continue;
-                // For cells holding exact pixel indices, check exact distance
                 int gi = grid[cy2*gw2+cx2];
-                if (gi == 1) {  // registered from previous tier (no exact coord)
-                    // approximate: check all placed points (slow but correct)
+                if (gi < 0) continue;
+                if (gi == INT_MAX) {
                     for (auto& pp : all_placed) {
-                        float ddx = pp.x - ix, ddy = pp.y - iy;
-                        if (ddx*ddx + ddy*ddy < md2) return true;
+                        float ddx=pp.x-ix, ddy=pp.y-iy;
+                        if (ddx*ddx+ddy*ddy < md2) return true;
                     }
-                    return false;
+                } else {
+                    float ddx=(float)(ix - gi%w), ddy=(float)(iy - gi/w);
+                    if (ddx*ddx+ddy*ddy < md2) return true;
                 }
-                float ddx = (float)(ix - gi % w);
-                float ddy = (float)(iy - gi / w);
-                if (ddx*ddx + ddy*ddy < md2) return true;
             }
             return false;
         };
 
-        // Build weight vector for this tier
-        // Dark pixels get boosted weight (outlines)
-        std::vector<float> wv(pool.size());
-        float cum = 0.0f;
+        // Weight: favor dark boundary pixels (they mark the outline precisely)
+        // and vivid colored pixels for inner edges
+        std::vector<float> wv(pool.size()); float cum = 0.0f;
         for (int k = 0; k < (int)pool.size(); ++k) {
-            int pidx = pool[k];
-            int i = pidx * 4;
-            uint8_t r = raw[i], g = raw[i+1], b = raw[i+2];
-            float dark = 1.0f - (r + g + b) / (3.0f * 255.0f);
-            float sat = (float)(std::max({r,g,b}) - std::min({r,g,b})) / 255.0f;
-            float wt = 0.4f + sat * 0.6f + dark * weight_dark_boost;
-            cum += wt;
-            wv[k] = cum;
+            int pi = pool[k]*4;
+            uint8_t r=raw[pi], g=raw[pi+1], b=raw[pi+2];
+            float dark_f = 1.0f - (r+g+b)/(3.0f*255.0f);
+            float sat    = (float)(std::max({r,g,b})-std::min({r,g,b}))/255.0f;
+            float wt     = 0.3f + sat*0.7f + dark_f*dark_boost;
+            cum += wt; wv[k] = cum;
         }
         if (cum <= 0.0f) return 0;
 
         int placed = 0;
-        int max_tries = budget * 60;
-        for (int att = 0; att < max_tries && placed < budget; ++att) {
-            float rv = randf() * cum;
-            int k = (int)(std::lower_bound(wv.begin(), wv.end(), rv) - wv.begin());
-            if (k >= (int)pool.size()) k = (int)pool.size() - 1;
-            int pidx = pool[k];
-            int px_i = pidx % w, py_i = pidx / w;
-            if (too_close(px_i, py_i)) continue;
-            grid[cell_of((float)px_i, (float)py_i)] = pidx;
-            all_placed.push_back({ (float)px_i, (float)py_i });
-            ImU32 col = drone_color(img, px_i, py_i);
-            img.pts.push_back({ (float)px_i, (float)py_i, app.active_cls, col });
-            ++placed;
-        }
-
-        // Fallback: relax spacing if pool doesn't have enough spread
-        if (placed < budget / 2 && !pool.empty()) {
-            md *= 0.55f; cs = md / 1.4142f; md2 = md * md;
-            gw2 = (int)ceilf((float)w / cs) + 2;
-            gh2 = (int)ceilf((float)h / cs) + 2;
-            grid.assign(gw2 * gh2, -1);
-            for (auto& pp : all_placed) {
-                int c = cell_of(pp.x, pp.y);
-                if (c >= 0 && c < (int)grid.size()) grid[c] = 1;
-            }
-            int extra_tries = (budget - placed) * 30;
-            for (int att = 0; att < extra_tries && placed < budget; ++att) {
-                float rv = randf() * cum;
+        auto do_pass = [&](int tries, int target) {
+            for (int att = 0; att < tries && placed < target; ++att) {
+                float rv = randf()*cum;
                 int k = (int)(std::lower_bound(wv.begin(), wv.end(), rv) - wv.begin());
-                if (k >= (int)pool.size()) k = (int)pool.size() - 1;
+                if (k >= (int)pool.size()) k = (int)pool.size()-1;
                 int pidx = pool[k];
-                int px_i = pidx % w, py_i = pidx / w;
+                int px_i = pidx%w, py_i = pidx/w;
                 if (too_close(px_i, py_i)) continue;
-                grid[cell_of((float)px_i, (float)py_i)] = pidx;
-                all_placed.push_back({ (float)px_i, (float)py_i });
-                ImU32 col = drone_color(img, px_i, py_i);
-                img.pts.push_back({ (float)px_i, (float)py_i, app.active_cls, col });
+                grid[cell_of((float)px_i,(float)py_i)] = pidx;
+                all_placed.push_back({(float)px_i,(float)py_i});
+                ImU32 col = drone_color(img, px_i, py_i, bg_r, bg_g, bg_b, has_alpha, BG_TOL2);
+                img.pts.push_back({(float)px_i,(float)py_i, app.active_cls, col});
                 ++placed;
             }
+        };
+
+        do_pass(budget*60, budget);
+
+        // Fallback: relax spacing if pool too sparse
+        if (placed < budget/2) {
+            md *= 0.6f; cs = md/1.4142f; md2 = md*md;
+            gw2=(int)ceilf((float)w/cs)+2; gh2=(int)ceilf((float)h/cs)+2;
+            grid.assign(gw2*gh2, -1);
+            for (auto& pp : all_placed) {
+                int c = cell_of(pp.x,pp.y);
+                if (c>=0&&c<(int)grid.size()) grid[c]=INT_MAX;
+            }
+            do_pass((budget-placed)*30, budget-placed);
         }
         return placed;
     };
 
-    // ── Step 5: Place each tier ───────────────────────────────────────────────
-    // Silhouette: dark boost 2.0 → outline pixels preferred over light edge pixels
-    int ps = place_tier(sil_idx, n_sil, 2.0f);
-    // Inner edges: moderate dark boost
-    int pi = place_tier(inn_idx, n_inn, 1.2f);
-    // Fill: no dark boost — prefer vivid colors
-    int pf = place_tier(fil_idx, n_fil, 0.0f);
+    // Silhouette: dark_boost=1.5 so outline pixels preferred over mid-tone edge pixels
+    int ps = place_tier(sil_pool, n_sil, 1.5f);
+    // Inner edges: dark_boost=0.5 so lighter/vivid side wins over dark separator pixels
+    int pi = place_tier(inn_pool, n_inn, 0.5f);
 
     app.selected_pt = -1;
-    SDL_Log("Auto place [%d %s]: sil=%d inn=%d fill=%d  total=%d/%d",
-            img_idx, img.path.filename().string().c_str(),
-            ps, pi, pf, ps+pi+pf, N);
+    SDL_Log("Auto place [%s]: sil=%d/%d  inner=%d/%d  total=%d",
+            img.path.filename().string().c_str(), ps, n_sil, pi, n_inn, ps+pi);
 }
 
-static void auto_place_drones(App& app) {
-    auto_place_drones_for(app, app.cur);
-}
+static void auto_place_drones(App& app) { auto_place_drones_for(app, app.cur); }
 
 static void auto_place_drones_batch(App& app) {
     int count = 0;
-    for (int i = 0; i < (int)app.images.size(); ++i) {
-        if (i < (int)app.img_selected.size() && app.img_selected[i]) {
-            auto_place_drones_for(app, i);
-            ++count;
-        }
-    }
-    if (count == 0 && app.cur >= 0)   // fallback: current image
-        auto_place_drones_for(app, app.cur);
-    SDL_Log("Batch auto-place done: %d image(s)", count);
+    for (int i = 0; i < (int)app.images.size(); ++i)
+        if (i < (int)app.img_selected.size() && app.img_selected[i])
+            { auto_place_drones_for(app, i); ++count; }
+    if (count == 0 && app.cur >= 0) auto_place_drones_for(app, app.cur);
+    SDL_Log("Batch auto-place: %d image(s)", count);
 }
 
-// ── Eraser ────────────────────────────────────────────────────────────────────
-// Removes all stroke points within eraser_radius_px screen pixels of (mx, my).
-// Strokes are split at erased gaps rather than deleted wholesale.
-static void erase_strokes_at(App& app, float mx, float my) {
-    if (app.cur < 0 || app.images.empty()) return;
-    auto& img = app.images[app.cur];
-    if (img.draw_strokes.empty()) return;
 
-    float r = (float)app.eraser_radius_px;
-    std::vector<std::vector<ImVec2>> new_strokes;
-
-    for (const auto& stroke : img.draw_strokes) {
-        std::vector<ImVec2> current;
-        for (const auto& pt : stroke) {
-            ImVec2 sp = img_to_screen(app, pt.x, pt.y);
-            if (std::hypotf(sp.x - mx, sp.y - my) < r) {
-                // Erased point — flush sub-stroke then start fresh
-                if (current.size() >= 2)
-                    new_strokes.push_back(std::move(current));
-                current.clear();
-            } else {
-                current.push_back(pt);
-            }
-        }
-        if (current.size() >= 2)
-            new_strokes.push_back(std::move(current));
-    }
-    img.draw_strokes = std::move(new_strokes);
-}
 
 
 
@@ -1118,177 +1022,82 @@ static void draw_panel_annotations(App& app) {
         focus_add = true;
     }
 
-    // ── Draw Mode ─────────────────────────────────────────────────────────────
+    // ── Auto Place ────────────────────────────────────────────────────────────
     ImGui::Spacing();
-    ImGui::SeparatorText("Draw Mode");
+    ImGui::SeparatorText("Auto Place");
 
     bool no_image = (app.cur < 0 || app.images.empty());
 
-    // N slider — always visible
-    ImGui::Text("Points (N)");
-    float slider_w = ImGui::GetContentRegionAvail().x - 60.0f;
-    ImGui::SetNextItemWidth(slider_w > 40 ? slider_w : 40);
-    ImGui::SliderInt("##perim", &app.dist_perimeter_n, 2, 512);
+    // N — total drone count
+    ImGui::Text("Total drones (N)");
+    float sw = ImGui::GetContentRegionAvail().x - 62.0f;
+    ImGui::SetNextItemWidth(sw > 40 ? sw : 40);
+    ImGui::SliderInt("##N", &app.dist_perimeter_n, 10, 1000);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(-1);
-    ImGui::InputInt("##perimN", &app.dist_perimeter_n, 0, 0);
-    app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 4096);
+    ImGui::InputInt("##Nv", &app.dist_perimeter_n, 0, 0);
+    app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 9999);
 
-    // Infill toggle + fill % slider (only when infill is on)
-    ImGui::Checkbox("Include fill drones", &app.auto_infill);
+    // Silhouette % — controls split between outer boundary and inner color edges
+    ImGui::Spacing();
+    ImGui::Text("Silhouette %%");
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("When on: part of N is placed inside color regions.\n"
-                          "When off: all N go to edges, outlines, and borders.");
-    if (app.auto_infill) {
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderInt("Fill %##fp", &app.fill_pct, 5, 80);
-        app.fill_pct = std::clamp(app.fill_pct, 5, 80);
-        int n_edge = app.dist_perimeter_n * (100 - app.fill_pct) / 100;
-        int n_fill = app.dist_perimeter_n - n_edge;
-        ImGui::TextDisabled("  %d perimeter  +  %d fill", n_edge, n_fill);
+        ImGui::SetTooltip("Outer boundary of the character.\nHigher = more drones on the outer edge.");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderInt("##sp", &app.sil_pct, 10, 95);
+    app.sil_pct = std::clamp(app.sil_pct, 10, 95);
+    {
+        int n_sil = app.dist_perimeter_n * app.sil_pct / 100;
+        int n_inn = app.dist_perimeter_n - n_sil;
+        ImGui::TextDisabled("  %d outer  +  %d inner edges  =  %d total",
+                            n_sil, n_inn, app.dist_perimeter_n);
     }
     ImGui::Spacing();
 
-    // Stroke state for current image
-    int stroke_count = 0;
-    if (!no_image) stroke_count = (int)app.images[app.cur].draw_strokes.size();
+    // Auto place buttons
+    {
+        int sel_count = 0;
+        for (bool s : app.img_selected) if (s) ++sel_count;
 
-    if (app.draw_mode_active) {
-        // Status line
-        if (app.eraser_mode)
-            ImGui::TextColored(ImVec4(0.6f, 0.85f, 1.0f, 1.0f), "◯ Eraser active");
-        else
-            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f), "● Draw mode active");
-        if (stroke_count > 0)
-            ImGui::TextDisabled("%d stroke(s) on canvas", stroke_count);
-        else
-            ImGui::TextDisabled(app.eraser_mode ? "Drag LMB to erase marks"
-                                                : "Hold LMB and drag to draw");
-        ImGui::TextDisabled("Z / RMB = undo stroke  |  Enter = apply");
-        ImGui::Spacing();
-
-        // ── Auto Place ────────────────────────────────────────────────────────
-        {
-            int sel_count = 0;
-            for (bool s : app.img_selected) if (s) ++sel_count;
-
-            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 70,  55, 140, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 95,  75, 185, 255));
-            if (ImGui::Button("Auto Place (this image)", ImVec2(-1, 0)))
-                auto_place_drones(app);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip(
-                    "Places N drones on the current image:\n"
-                    " SILHOUETTE (75%%) — outer boundary, dark outlines\n"
-                    "   colored from nearest surrounding region\n"
-                    " INNER EDGES (25%%) — color region boundaries\n"
-                    " FILL (optional) — interior of color regions\n\n"
-                    "Per-tier spacing: silhouette always densely covered.\n"
-                    "Background auto-detected (alpha for PNG,\n"
-                    "border-color for JPEG).");
-            ImGui::PopStyleColor(2);
-
-            if (sel_count >= 2) {
-                ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 55,  90, 145, 255));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 75, 120, 185, 255));
-                char lbl[64];
-                snprintf(lbl, sizeof(lbl), "Auto Place (%d selected)", sel_count);
-                if (ImGui::Button(lbl, ImVec2(-1, 0)))
-                    auto_place_drones_batch(app);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Runs Auto Place on every checked image.\nSelect images with the checkboxes in the Images panel.");
-                ImGui::PopStyleColor(2);
-            }
-        }
-        ImGui::Spacing();
-
-        // ── Draw / Eraser toggle ─────────────────────────────────────────────
-        {
-            float hw = (ImGui::GetContentRegionAvail().x
-                        - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-
-            // Draw button — highlighted when NOT in eraser mode
-            if (!app.eraser_mode) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(55, 100, 55, 255));
-            else                  ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(45, 45, 55, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(75, 130, 75, 255));
-            if (ImGui::Button("✏ Draw", ImVec2(hw, 0))) app.eraser_mode = false;
-            ImGui::PopStyleColor(2);
-
-            ImGui::SameLine();
-
-            // Eraser button — highlighted when eraser IS active
-            if (app.eraser_mode) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(50, 110, 155, 255));
-            else                 ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(45, 45, 55, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 140, 185, 255));
-            if (ImGui::Button("◯ Eraser", ImVec2(-1, 0))) app.eraser_mode = true;
-            ImGui::PopStyleColor(2);
-        }
-
-        // Eraser radius slider — only shown when eraser is active
-        if (app.eraser_mode) {
-            ImGui::Text("Eraser radius (px)");
-            ImGui::SetNextItemWidth(-1);
-            ImGui::SliderInt("##erad", &app.eraser_radius_px, 4, 120);
-        }
-        ImGui::Spacing();
-
-        // ── Apply ─────────────────────────────────────────────────────────────
-        bool no_strokes = (stroke_count == 0);
-        if (no_strokes) ImGui::BeginDisabled();
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 120,  60, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 55, 160,  80, 255));
-        if (ImGui::Button("Apply N Points", ImVec2(-1, 0)))
-            commit_draw_strokes(app);
-        ImGui::PopStyleColor(2);
-        if (no_strokes) ImGui::EndDisabled();
-
-        // Clear marks without placing points
-        if (!no_strokes) {
-            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 40, 40, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160, 60, 60, 255));
-            if (ImGui::Button("Clear Marks", ImVec2(-1, 0)))
-                app.images[app.cur].draw_strokes.clear();
-            ImGui::PopStyleColor(2);
-        }
-
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(70, 70, 80, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(95, 95, 108, 255));
-        if (ImGui::Button("Exit Draw Mode", ImVec2(-1, 0))) {
-            app.draw_mode_active = false;
-            app.draw_is_drawing  = false;
-        }
-        ImGui::PopStyleColor(2);
-
-    } else {
-        // Not in draw mode — show enter button
         if (no_image) ImGui::BeginDisabled();
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(55, 85, 145, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(75, 115, 185, 255));
-        if (ImGui::Button("Enter Draw Mode", ImVec2(-1, 0)))
-            app.draw_mode_active = true;
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(70, 55, 140, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(95, 75, 185, 255));
+        if (ImGui::Button("Auto Place (this image)", ImVec2(-1, 0)))
+            auto_place_drones(app);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip(
+                "Places N drones on the current image.\n\n"
+                "SILHOUETTE (%d%% = %d drones):\n"
+                "  Pixels on the outer boundary.\n"
+                "  Position on outline, color from\n"
+                "  nearest visible body region.\n\n"
+                "INNER EDGES (%d%% = %d drones):\n"
+                "  Pixels at color boundaries inside\n"
+                "  the character (eyes, belly, fins…).\n"
+                "  Placed on the lighter/colored side\n"
+                "  so they are visible in the dark.\n\n"
+                "No black drones. No random fill.",
+                app.sil_pct,
+                app.dist_perimeter_n * app.sil_pct / 100,
+                100 - app.sil_pct,
+                app.dist_perimeter_n - app.dist_perimeter_n * app.sil_pct / 100);
         ImGui::PopStyleColor(2);
         if (no_image) ImGui::EndDisabled();
 
-        // If there are stored strokes, let user apply or clear even outside draw mode
-        if (stroke_count > 0) {
-            ImGui::Spacing();
-            ImGui::TextDisabled("%d stroke(s) stored", stroke_count);
-            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 40, 120,  60, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 55, 160,  80, 255));
-            if (ImGui::Button("Apply N Points##out", ImVec2(-1, 0)))
-                commit_draw_strokes(app);
+        if (sel_count >= 2) {
+            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(55, 90, 145, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(75, 120, 185, 255));
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "Auto Place (%d selected)##batch", sel_count);
+            if (ImGui::Button(lbl, ImVec2(-1, 0)))
+                auto_place_drones_batch(app);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Runs Auto Place on every checked image.\n"
+                                  "Check images with the boxes in the Images panel.");
             ImGui::PopStyleColor(2);
-            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 40, 40, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160, 60, 60, 255));
-            if (ImGui::Button("Clear Marks##out", ImVec2(-1, 0)))
-                app.images[app.cur].draw_strokes.clear();
-            ImGui::PopStyleColor(2);
-        } else {
-            ImGui::TextDisabled("Draw marks → distribute N points");
         }
     }
+    ImGui::Spacing();
 
     // ── Points for current image ──────────────────────────────────────────────
     ImGui::Spacing();
@@ -1536,27 +1345,6 @@ static void draw_canvas(App& app) {
             }
         }
 
-        // ── Freehand stroke overlay (visible only in draw mode) ───────────────
-        if (app.draw_mode_active && !img.draw_strokes.empty()) {
-            for (int si = 0; si < (int)img.draw_strokes.size(); ++si) {
-                const auto& stroke = img.draw_strokes[si];
-                if (stroke.size() < 2) {
-                    // Single dot — draw a small circle
-                    if (!stroke.empty()) {
-                        ImVec2 sp = img_to_screen(app, stroke[0].x, stroke[0].y);
-                        dl->AddCircleFilled(sp, 2.5f, IM_COL32(255, 200, 50, 200));
-                    }
-                    continue;
-                }
-                // Polyline for this stroke
-                for (int i = 0; i + 1 < (int)stroke.size(); ++i) {
-                    ImVec2 a = img_to_screen(app, stroke[i].x,     stroke[i].y);
-                    ImVec2 b = img_to_screen(app, stroke[i+1].x,   stroke[i+1].y);
-                    dl->AddLine(a, b, IM_COL32(255, 200, 50, 210), 2.0f);
-                }
-            }
-        }
-
         dl->PopClipRect();
 
     } else {
@@ -1568,54 +1356,19 @@ static void draw_canvas(App& app) {
                     IM_COL32(100, 100, 110, 255), msg);
     }
 
-    // ── Crosshair cursor / eraser circle — always visible when mouse is in canvas ──
+    // ── Crosshair cursor + color preview dot ─────────────────────────────────
     if (app.cursor_in_canvas) {
         ImVec2 mp = ImGui::GetMousePos();
-        if (app.draw_mode_active && app.eraser_mode) {
-            // Eraser: show a white circle at cursor, no crosshair
-            float r = (float)app.eraser_radius_px;
-            dl->AddCircle(mp, r, IM_COL32(255, 255, 255, 200), 0, 1.5f);
-            dl->AddCircle(mp, r, IM_COL32(0, 0, 0, 100), 0, 3.0f); // dark outline
-        } else {
-            // Normal crosshair
-            dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
-                        IM_COL32(255, 255, 255, 30), 1.0f);
-            dl->AddLine({ mp.x, app.canvas_pos.y }, { mp.x, cBR.y },
-                        IM_COL32(255, 255, 255, 30), 1.0f);
-            if (has_image) {
-                const auto& cimg = app.images[app.cur];
-                ImU32 col = sample_nearby_color(cimg, app.img_cursor_x, app.img_cursor_y, 2);
-                dl->AddCircleFilled(mp, 5.5f, IM_COL32(0, 0, 0, 180));
-                dl->AddCircleFilled(mp, 4.5f, col);
-            }
+        dl->AddLine({ app.canvas_pos.x, mp.y }, { cBR.x, mp.y },
+                    IM_COL32(255, 255, 255, 30), 1.0f);
+        dl->AddLine({ mp.x, app.canvas_pos.y }, { mp.x, cBR.y },
+                    IM_COL32(255, 255, 255, 30), 1.0f);
+        if (has_image) {
+            const auto& cimg = app.images[app.cur];
+            ImU32 col = sample_nearby_color(cimg, app.img_cursor_x, app.img_cursor_y, 2);
+            dl->AddCircleFilled(mp, 5.5f, IM_COL32(0, 0, 0, 180));
+            dl->AddCircleFilled(mp, 4.5f, col);
         }
-    }
-
-    // Draw-mode canvas border + corner label
-    if (app.draw_mode_active) {
-        ImU32 border_col = app.eraser_mode
-            ? IM_COL32(100, 180, 255, 180)
-            : IM_COL32(255, 200,  50, 180);
-        dl->AddRect(app.canvas_pos, cBR, border_col, 0, 0, 2.5f);
-        int sc = has_image ? (int)app.images[app.cur].draw_strokes.size() : 0;
-        char lbl[80];
-        if (app.eraser_mode)
-            snprintf(lbl, sizeof(lbl), "  ERASER  ·  radius %dpx  ", app.eraser_radius_px);
-        else if (app.draw_is_drawing)
-            snprintf(lbl, sizeof(lbl), "  DRAWING…  ");
-        else if (sc > 0)
-            snprintf(lbl, sizeof(lbl), "  DRAW MODE  ·  %d stroke(s)  ", sc);
-        else
-            snprintf(lbl, sizeof(lbl), "  DRAW MODE  ·  hold LMB to draw  ");
-        ImU32 lbl_col = app.eraser_mode
-            ? IM_COL32(100, 200, 255, 255)
-            : IM_COL32(255, 200,  50, 255);
-        ImVec2 ls = ImGui::CalcTextSize(lbl);
-        ImVec2 lp = { app.canvas_pos.x + 6.0f, app.canvas_pos.y + 6.0f };
-        dl->AddRectFilled({ lp.x - 2, lp.y - 1 },
-                          { lp.x + ls.x + 2, lp.y + ls.y + 1 },
-                          IM_COL32(0, 0, 0, 160), 3.0f);
-        dl->AddText(lp, lbl_col, lbl);
     }
 
     // ── Input: InvisibleButton covers the canvas ───────────────────────────
@@ -1683,123 +1436,54 @@ static void draw_canvas(App& app) {
         }
     }
 
-    // ── Freehand stroke input (draw mode) ────────────────────────────────────
-    if (app.draw_mode_active && has_image && !app.is_panning) {
-        auto& dimg = app.images[app.cur];
-        bool lmb_down    = ImGui::IsMouseDown(ImGuiMouseButton_Left);
-        bool lmb_clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
-
-        if (app.eraser_mode) {
-            // ── Eraser: drag erases stroke points near cursor ─────────────
-            if (lmb_down && hovered)
-                erase_strokes_at(app, mouse.x, mouse.y);
+    // ── Left-click: add point ─────────────────────────────────────────────────
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning && has_image) {
+        if (app.hovered_pt >= 0) {
+            app.selected_pt = (app.selected_pt == app.hovered_pt) ? -1 : app.hovered_pt;
         } else {
-            // ── Draw: drag paints a new stroke ────────────────────────────
-            if (lmb_clicked && hovered) {
-                dimg.draw_strokes.push_back({});
-                app.draw_is_drawing = true;
-            }
-
-            if (app.draw_is_drawing && lmb_down) {
-                if (!dimg.draw_strokes.empty()) {
-                    auto& stroke = dimg.draw_strokes.back();
-                    float cx = std::clamp(img_mp.x, 0.0f, (float)dimg.w);
-                    float cy = std::clamp(img_mp.y, 0.0f, (float)dimg.h);
-                    if (stroke.empty() ||
-                        std::hypotf(cx - stroke.back().x, cy - stroke.back().y) >= 1.0f)
-                        stroke.push_back({ cx, cy });
-                }
-            }
-
-            if (!lmb_down && app.draw_is_drawing) {
-                app.draw_is_drawing = false;
-                if (!dimg.draw_strokes.empty() &&
-                    dimg.draw_strokes.back().size() < 2)
-                    dimg.draw_strokes.pop_back();
-            }
+            auto& cur_img = app.images[app.cur];
+            float ix = std::clamp(img_mp.x, 0.0f, (float)cur_img.w);
+            float iy = std::clamp(img_mp.y, 0.0f, (float)cur_img.h);
+            ImU32 col = sample_nearby_color(cur_img, ix, iy);
+            cur_img.pts.push_back({ ix, iy, app.active_cls, col });
+            app.selected_pt = (int)cur_img.pts.size() - 1;
         }
     }
 
-    // ── Left-click: normal annotation mode only ───────────────────────────────
-    if (!app.draw_mode_active &&
-        ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning) {
-        if (has_image) {
-            if (app.hovered_pt >= 0) {
-                app.selected_pt = (app.selected_pt == app.hovered_pt) ? -1 : app.hovered_pt;
-            } else {
-                auto& cur_img = app.images[app.cur];
-                float ix = std::clamp(img_mp.x, 0.0f, (float)cur_img.w);
-                float iy = std::clamp(img_mp.y, 0.0f, (float)cur_img.h);
-                ImU32 col = sample_nearby_color(cur_img, ix, iy);
-                cur_img.pts.push_back({ ix, iy, app.active_cls, col });
-                app.selected_pt = (int)cur_img.pts.size() - 1;
-            }
-        }
+    // ── Right-click: delete hovered point ────────────────────────────────────
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !app.is_panning
+        && app.hovered_pt >= 0 && has_image) {
+        app.images[app.cur].pts.erase(
+            app.images[app.cur].pts.begin() + app.hovered_pt);
+        app.hovered_pt  = -1;
+        app.selected_pt = -1;
     }
 
-    // ── Right-click ───────────────────────────────────────────────────────────
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && !app.is_panning) {
-        if (app.draw_mode_active && has_image) {
-            // Undo last stroke
-            auto& dimg = app.images[app.cur];
-            if (!dimg.draw_strokes.empty())
-                dimg.draw_strokes.pop_back();
-        } else if (!app.draw_mode_active && app.hovered_pt >= 0 && has_image) {
-            app.images[app.cur].pts.erase(
-                app.images[app.cur].pts.begin() + app.hovered_pt);
-            app.hovered_pt  = -1;
-            app.selected_pt = -1;
-        }
-    }
-
-    // Keyboard shortcuts (skip if typing in any text box)
+    // ── Keyboard shortcuts ────────────────────────────────────────────────────
     if (!io_wants_text) {
-        if (app.draw_mode_active) {
-            // ── Draw mode keys ────────────────────────────────────────────
-            // Enter → apply strokes as annotation points
-            if (ImGui::IsKeyPressed(ImGuiKey_Enter) && has_image)
-                commit_draw_strokes(app);
-            // Z → undo last stroke
-            if (ImGui::IsKeyPressed(ImGuiKey_Z) && has_image) {
-                auto& dimg = app.images[app.cur];
-                if (!dimg.draw_strokes.empty())
-                    dimg.draw_strokes.pop_back();
-            }
-        } else {
-            // ── Normal mode keys ──────────────────────────────────────────
-            // F → fit image
-            if (ImGui::IsKeyPressed(ImGuiKey_F)) fit_image(app);
+        if (ImGui::IsKeyPressed(ImGuiKey_F)) fit_image(app);
 
-            // Delete / Backspace → remove selected point
-            if ((ImGui::IsKeyPressed(ImGuiKey_Delete) ||
-                 ImGui::IsKeyPressed(ImGuiKey_Backspace)) &&
-                 app.selected_pt >= 0 && has_image) {
-                auto& pts = app.images[app.cur].pts;
-                if (app.selected_pt < (int)pts.size()) {
-                    pts.erase(pts.begin() + app.selected_pt);
-                    app.selected_pt = -1;
-                }
-            }
-
-            // ← / → → navigate images
-            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && app.cur > 0) {
-                app.cur--;
+        if ((ImGui::IsKeyPressed(ImGuiKey_Delete) ||
+             ImGui::IsKeyPressed(ImGuiKey_Backspace)) &&
+             app.selected_pt >= 0 && has_image) {
+            auto& pts = app.images[app.cur].pts;
+            if (app.selected_pt < (int)pts.size()) {
+                pts.erase(pts.begin() + app.selected_pt);
                 app.selected_pt = -1;
-                app.pending_fit  = true;
-            }
-            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) &&
-                app.cur < (int)app.images.size() - 1) {
-                app.cur++;
-                app.selected_pt = -1;
-                app.pending_fit  = true;
-            }
-
-            // Number keys 1-8 → switch active class
-            for (int k = 0; k < std::min((int)app.classes.size(), 8); ++k) {
-                if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k)))
-                    app.active_cls = k;
             }
         }
+
+        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && app.cur > 0) {
+            app.cur--; app.selected_pt = -1; app.pending_fit = true;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) &&
+            app.cur < (int)app.images.size() - 1) {
+            app.cur++; app.selected_pt = -1; app.pending_fit = true;
+        }
+
+        for (int k = 0; k < std::min((int)app.classes.size(), 8); ++k)
+            if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k)))
+                app.active_cls = k;
     }
 
     ImGui::End();
@@ -1927,10 +1611,7 @@ int main(int argc, char* argv[]) {
 
     while (app.running) {
         // ── Determine whether we need continuous updates this iteration ──────
-        bool continuous = app.cursor_in_canvas   // live color preview under cursor
-                       || app.draw_mode_active   // stroke rendering + status label
-                       || app.draw_is_drawing    // actively painting a stroke
-                       || (app.draw_mode_active && app.eraser_mode) // eraser circle tracks cursor
+        bool continuous = app.cursor_in_canvas   // live color preview
                        || app.is_panning;        // smooth pan feedback
         int wait_ms = continuous ? 16 : 200;
 
@@ -1947,16 +1628,8 @@ int main(int argc, char* argv[]) {
                     app.running = false;
                     break;
                 case SDL_EVENT_KEY_DOWN:
-                    if (ev.key.key == SDLK_ESCAPE) {
-                        if (app.draw_mode_active) {
-                            // Exit draw mode — strokes are preserved, not cleared
-                            app.draw_mode_active = false;
-                            app.draw_is_drawing  = false;
-                            app.eraser_mode      = false;
-                        } else {
-                            app.running = false;
-                        }
-                    }
+                    if (ev.key.key == SDLK_ESCAPE)
+                        app.running = false;
                     break;
                 case SDL_EVENT_DROP_FILE:
                     if (ev.drop.data)
