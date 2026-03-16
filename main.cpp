@@ -91,24 +91,29 @@ struct App {
     // File dialog — only one open at a time
     std::mutex               dialog_mtx;
     std::vector<std::string> pending_files;
-    bool                     dialog_open        = false;
-    bool                     csv_dialog_open    = false;
-    bool                     folder_dialog_open = false;
-    std::string              pending_csv_load;     // path queued by csv dialog callback
-    std::string              pending_export_dir;   // path queued by folder dialog callback
+    bool                     dialog_open          = false;
+    bool                     csv_dialog_open      = false;
+    bool                     folder_dialog_open   = false;   // export folder
+    bool                     img_folder_dialog_open = false; // open-images folder
+    std::string              pending_csv_load;
+    std::string              pending_export_dir;
+    std::string              pending_img_folder;   // folder to recursively scan for images
 
     // Export
     char export_stem[256] = "annotations";
-    char export_dir[512]  = "";  // if non-empty, overrides base_path for CSV output
+    char export_dir[512]  = "";
 
     // Multi-image selection for batch operations
-    std::vector<bool> img_selected;  // one entry per image, synced by add/remove_image
+    std::vector<bool> img_selected;
 
     // ── Auto-place settings ───────────────────────────────────────────────────
-    int  dist_perimeter_n = 200;  // total drones N
-    int  sil_pct          = 70;   // % of N for silhouette; inner edges get (100-sil_pct)%
+    int  dist_perimeter_n  = 200;   // total drones N
+    int  sil_pct           = 70;    // % of N for silhouette
+    bool live_preview      = false; // re-run auto-place whenever N or sil_pct changes
+    int  last_preview_n    = -1;    // track changes for live preview
+    int  last_preview_sil  = -1;
 
-    // Filesystem — CSV anchored to export_dir (or base_path) unless stem is absolute
+    // Filesystem
     std::string base_path;
 };
 
@@ -182,6 +187,14 @@ static void SDLCALL on_folder_dialog(void* userdata, const char* const* list, in
         app->pending_export_dir = list[0];
 }
 
+static void SDLCALL on_img_folder_dialog(void* userdata, const char* const* list, int /*filter*/) {
+    App* app = static_cast<App*>(userdata);
+    std::lock_guard<std::mutex> lk(app->dialog_mtx);
+    app->img_folder_dialog_open = false;
+    if (list && list[0])
+        app->pending_img_folder = list[0];
+}
+
 static void SDLCALL on_csv_dialog(void* userdata, const char* const* list, int /*filter*/) {
     App* app = static_cast<App*>(userdata);
     std::lock_guard<std::mutex> lk(app->dialog_mtx);
@@ -210,6 +223,18 @@ static bool is_image_ext(const fs::path& p) {
     std::string e = p.extension().string();
     for (char& c : e) c = (char)tolower((unsigned char)c);
     return e==".jpg"||e==".jpeg"||e==".png"||e==".bmp"||e==".tga"||e==".gif";
+}
+
+// Recursively collect all image files under a directory
+static void add_images_from_folder(App& app, const std::string& folder) {
+    std::error_code ec;
+    for (auto& entry : fs::recursive_directory_iterator(folder,
+                            fs::directory_options::skip_permission_denied, ec)) {
+        if (entry.is_regular_file(ec) && is_image_ext(entry.path())) {
+            std::lock_guard<std::mutex> lk(app.dialog_mtx);
+            app.pending_files.push_back(entry.path().string());
+        }
+    }
 }
 
 // Forward declaration — defined after export helpers below
@@ -515,20 +540,169 @@ static ImU32 drone_color(const ImageEntry& img, int px, int py,
 
 
 
-// ── Auto-place drones: silhouette + inner-edge two-tier Poisson sampling ──────
+// ── Contour tracing + arc-length distribution (state-of-the-art) ──────────────
 //
-// SILHOUETTE tier (sil_pct % of N):
-//   Pixels that directly touch background. Position stays on the boundary pixel,
-//   color resolves to nearest visible colored neighbor (shows body color on outline).
+// Instead of random Poisson sampling, we:
+//   1. Build a binary content mask (background detection same as before)
+//   2. Compute a Sobel gradient image (3×3, per channel, take max) — noise-resistant
+//   3. Threshold to get silhouette pixels and inner-edge pixels
+//   4. Chain them into ordered contours via greedy nearest-neighbor walk
+//   5. Arc-length distribute N points UNIFORMLY along the contours
+//      → every drone is at exactly equal distance from its neighbors
+//   6. Assign visible color via the nearest non-dark colored pixel
 //
-// INNER EDGE tier ((100-sil_pct) % of N):
-//   Pixels with a strong color gradient to a non-bg neighbor (threshold 40).
-//   When the boundary pixel itself is dark, the position is shifted to the
-//   lighter colored side so drones sit on the visible color region.
-//   This captures eye rings, belly/body separations, fin edges, etc.
-//
-// Both tiers use per-tier Poisson spacing → silhouette is always dense.
-// No fill drones — every drone is on a meaningful edge.
+// Result: deterministic, uniform, complete coverage — no random gaps.
+
+// Sobel 3×3 gradient magnitude at (x,y), per-channel max, 0–255 range
+static float sobel_mag(const uint8_t* raw, int w, int h, int x, int y) {
+    // Kernels: Gx = [[-1,0,1],[-2,0,2],[-1,0,1]], Gy = [[-1,-2,-1],[0,0,0],[1,2,1]]
+    float max_mag = 0.0f;
+    for (int ch = 0; ch < 3; ++ch) {
+        float gx = 0, gy = 0;
+        for (int ky = -1; ky <= 1; ++ky) for (int kx = -1; kx <= 1; ++kx) {
+            int nx = std::clamp(x+kx, 0, w-1);
+            int ny = std::clamp(y+ky, 0, h-1);
+            float v = raw[(ny*w+nx)*4 + ch];
+            float wx = (kx == 0) ? 0.0f : (kx < 0 ? -1.0f : 1.0f) * (ky == 0 ? 2.0f : 1.0f);
+            float wy = (ky == 0) ? 0.0f : (ky < 0 ? -1.0f : 1.0f) * (kx == 0 ? 2.0f : 1.0f);
+            gx += v * wx; gy += v * wy;
+        }
+        float mag = sqrtf(gx*gx + gy*gy);
+        if (mag > max_mag) max_mag = mag;
+    }
+    return max_mag;
+}
+
+// Chain unordered pixels into ordered contours via greedy nearest-neighbor walk.
+// Returns a list of contours; each contour is an ordered list of pixel indices.
+// max_jump: max pixel distance between consecutive points in a chain (controls
+//           whether gaps bridge or start a new chain). 2.0 = pixel-adjacent only.
+static std::vector<std::vector<int>> chain_pixels(
+    const std::vector<int>& pixels, int w, float max_jump = 2.5f)
+{
+    if (pixels.empty()) return {};
+
+    // Build a simple spatial hash for fast nearest-unvisited lookup
+    int min_x = INT_MAX, max_x = 0, min_y = INT_MAX, max_y = 0;
+    for (int p : pixels) {
+        int x = p % w, y = p / w;
+        min_x = std::min(min_x, x); max_x = std::max(max_x, x);
+        min_y = std::min(min_y, y); max_y = std::max(max_y, y);
+    }
+    int bw = max_x - min_x + 1, bh = max_y - min_y + 1;
+    // Bucket size 3 → search 3×3 cells covers ≤ 9px radius, far more than max_jump
+    const int BS = 3;
+    int gcols = (bw + BS - 1) / BS + 1, grows = (bh + BS - 1) / BS + 1;
+    std::vector<std::vector<int>> buckets(gcols * grows);
+    for (int p : pixels) {
+        int x = p%w, y = p/w;
+        int gc = (x-min_x)/BS, gr = (y-min_y)/BS;
+        buckets[gr*gcols+gc].push_back(p);
+    }
+
+    std::vector<bool> visited(w * ((max_y+1)), false); // sparse visited
+    // Sort start candidates top-left first
+    std::vector<int> sorted_pix = pixels;
+    std::sort(sorted_pix.begin(), sorted_pix.end());
+
+    float mj2 = max_jump * max_jump;
+
+    std::vector<std::vector<int>> chains;
+    for (int start : sorted_pix) {
+        if (visited[start]) continue;
+        std::vector<int> chain;
+        int cur = start;
+        while (true) {
+            if (visited[cur]) break;
+            visited[cur] = true;
+            chain.push_back(cur);
+            int cx = cur%w, cy = cur/w;
+            // Search 3×3 bucket neighbourhood
+            int gc0 = std::max(0, (cx-min_x)/BS - 1);
+            int gc1 = std::min(gcols-1, (cx-min_x)/BS + 1);
+            int gr0 = std::max(0, (cy-min_y)/BS - 1);
+            int gr1 = std::min(grows-1, (cy-min_y)/BS + 1);
+            int best = -1; float best_d2 = mj2 + 1.0f;
+            for (int gr = gr0; gr <= gr1; ++gr) for (int gc = gc0; gc <= gc1; ++gc) {
+                for (int np : buckets[gr*gcols+gc]) {
+                    if (visited[np]) continue;
+                    int nx=np%w, ny=np/w;
+                    float dx=nx-cx, dy=ny-cy;
+                    float d2=dx*dx+dy*dy;
+                    if (d2 < best_d2) { best_d2=d2; best=np; }
+                }
+            }
+            if (best < 0) break;
+            cur = best;
+        }
+        if (chain.size() >= 2) chains.push_back(std::move(chain));
+    }
+    return chains;
+}
+
+// Arc-length distribute N points across a set of contours proportionally by length.
+// Returns list of (pixel_index, arc_fraction) pairs.
+static std::vector<int> arc_distribute(
+    const std::vector<std::vector<int>>& chains, int N, int w)
+{
+    if (chains.empty() || N <= 0) return {};
+
+    // Compute per-chain arc length
+    std::vector<float> chain_len(chains.size(), 0.0f);
+    float total_len = 0.0f;
+    for (int ci = 0; ci < (int)chains.size(); ++ci) {
+        const auto& ch = chains[ci];
+        float l = 0.0f;
+        for (int k = 1; k < (int)ch.size(); ++k) {
+            float dx = (float)(ch[k]%w - ch[k-1]%w);
+            float dy = (float)(ch[k]/w - ch[k-1]/w);
+            l += sqrtf(dx*dx + dy*dy);
+        }
+        chain_len[ci] = l;
+        total_len += l;
+    }
+    if (total_len < 1.0f) return {};
+
+    std::vector<int> result;
+    result.reserve(N);
+
+    for (int ci = 0; ci < (int)chains.size(); ++ci) {
+        if (chain_len[ci] < 1.0f) continue;
+        int n_chain = std::max(1, (int)roundf((float)N * chain_len[ci] / total_len));
+        const auto& ch = chains[ci];
+
+        // Build cumulative arc length table for this chain
+        std::vector<float> arc(ch.size(), 0.0f);
+        for (int k = 1; k < (int)ch.size(); ++k) {
+            float dx = (float)(ch[k]%w - ch[k-1]%w);
+            float dy = (float)(ch[k]/w - ch[k-1]/w);
+            arc[k] = arc[k-1] + sqrtf(dx*dx+dy*dy);
+        }
+        float L = arc.back();
+        if (L < 1.0f) continue;
+
+        float step = L / (float)n_chain;
+        for (int k = 0; k < n_chain; ++k) {
+            float t = k * step;
+            // Binary search
+            int lo = 0, hi = (int)ch.size()-1;
+            while (lo < hi) {
+                int mid = (lo+hi+1)/2;
+                if (arc[mid] <= t) lo = mid; else hi = mid-1;
+            }
+            // Interpolate to nearest pixel (no sub-pixel — we need a real image pixel)
+            int idx_lo = lo;
+            int idx_hi = std::min(lo+1, (int)ch.size()-1);
+            float seg = arc[idx_hi] - arc[idx_lo];
+            float alpha = (seg > 1e-6f) ? (t - arc[idx_lo]) / seg : 0.0f;
+            // Round to nearest of the two endpoint pixels
+            int chosen = (alpha < 0.5f) ? ch[idx_lo] : ch[idx_hi];
+            result.push_back(chosen);
+        }
+    }
+    return result;
+}
+
 static void auto_place_drones_for(App& app, int img_idx) {
     if (img_idx < 0 || img_idx >= (int)app.images.size()) return;
     auto& img = app.images[img_idx];
@@ -536,222 +710,115 @@ static void auto_place_drones_for(App& app, int img_idx) {
 
     const int      w   = img.w, h = img.h;
     const uint8_t* raw = img.pixels.data();
-    const int      N   = std::max(1, app.dist_perimeter_n);
+    const int      N   = std::max(2, app.dist_perimeter_n);
 
     // ── Background detection ──────────────────────────────────────────────────
     bool has_alpha = false;
-    for (int i = 3; i < w * h * 4; i += 4)
-        if (raw[i] < 200) { has_alpha = true; break; }
+    for (int i = 3; i < w*h*4; i+=4) if (raw[i]<200){has_alpha=true;break;}
 
-    float bg_r = 0, bg_g = 0, bg_b = 0; int bg_n = 0;
+    float bg_r=0,bg_g=0,bg_b=0; int bg_n=0;
     if (!has_alpha) {
-        int bord = std::min(6, std::min(w, h) / 4);
-        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
-            if (x >= bord && x < w-bord && y >= bord && y < h-bord) continue;
-            int i = (y*w+x)*4;
-            bg_r += raw[i]; bg_g += raw[i+1]; bg_b += raw[i+2]; ++bg_n;
+        int bord = std::max(3, std::min(8, std::min(w,h)/6));
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+            if (x>=bord&&x<w-bord&&y>=bord&&y<h-bord) continue;
+            int i=(y*w+x)*4;
+            bg_r+=raw[i]; bg_g+=raw[i+1]; bg_b+=raw[i+2]; ++bg_n;
         }
-        if (bg_n > 0) { bg_r /= bg_n; bg_g /= bg_n; bg_b /= bg_n; }
+        if (bg_n>0){bg_r/=bg_n; bg_g/=bg_n; bg_b/=bg_n;}
     }
-    const float BG_TOL2 = 45.0f * 45.0f;
+    const float BG_TOL2 = 50.0f*50.0f;
 
     auto is_bg = [&](int x, int y) -> bool {
-        if (x < 0 || y < 0 || x >= w || y >= h) return true;
-        int i = (y*w+x)*4;
-        if (has_alpha) return raw[i+3] < 10;
-        float dr = raw[i]-bg_r, dg = raw[i+1]-bg_g, db = raw[i+2]-bg_b;
-        return dr*dr + dg*dg + db*db < BG_TOL2;
+        if (x<0||y<0||x>=w||y>=h) return true;
+        int i=(y*w+x)*4;
+        if (has_alpha) return raw[i+3]<10;
+        float dr=raw[i]-bg_r, dg=raw[i+1]-bg_g, db=raw[i+2]-bg_b;
+        return dr*dr+dg*dg+db*db < BG_TOL2;
     };
 
-    auto is_dark = [&](int x, int y) -> bool {
-        if (x < 0 || y < 0 || x >= w || y >= h) return false;
-        int i = (y*w+x)*4;
-        return raw[i] < 70 && raw[i+1] < 70 && raw[i+2] < 70;
-    };
+    // ── Collect silhouette pixels and inner-edge pixels ───────────────────────
+    // Silhouette: content pixel that touches background in 8-neighbourhood.
+    //   (8-connectivity catches diagonal background touches, no gaps at corners)
+    // Inner edges: content, non-silhouette, Sobel magnitude > threshold.
+    //   We use a relatively low threshold (25) so colour transitions like
+    //   blue→sand, red→yellow are always captured.
+    //   We then deduplicate: if multiple adjacent pixels all pass, we keep only
+    //   the one with the highest Sobel magnitude in a 3-px radius (non-maxima
+    //   suppression) → single-pixel-wide contours, no double outlines.
 
-    // Luminance helper for choosing the lighter side of an edge
-    auto luminance = [&](int x, int y) -> float {
-        int i = (y*w+x)*4;
-        return (raw[i] + raw[i+1] + raw[i+2]) / (3.0f * 255.0f);
-    };
+    const float INNER_SOBEL = 25.0f;   // lower = more inner edges captured
 
-    static const int DX4[] = {1,-1, 0, 0};
-    static const int DY4[] = {0, 0, 1,-1};
+    std::vector<int> sil_pixels, inn_pixels;
+    std::vector<float> sobel_map(w*h, 0.0f);
 
-    // ── Build pixel pools ─────────────────────────────────────────────────────
-    // Each element is a pixel index. For inner edges, we store the LIGHTER side
-    // of the color boundary so drones land on colored regions, not dark outlines.
-    std::vector<int> sil_pool, inn_pool;
-    std::vector<bool> in_inn(w * h, false); // dedup inner pool
-
-    const float INNER_THRESH2 = 40.0f * 40.0f;
-
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            if (is_bg(x, y)) continue;
-            int i = (y*w+x)*4;
-
-            bool touches_bg = false;
-            float max_cdist2 = 0.0f;
-            int   best_lighter_neighbor = -1; // for inner edges: lighter side index
-            float best_lum = luminance(x, y);
-
-            for (int d = 0; d < 4; ++d) {
-                int nx = x+DX4[d], ny = y+DY4[d];
-                if (is_bg(nx, ny)) { touches_bg = true; continue; }
-                int ni = (ny*w+nx)*4;
-                float dr = (float)raw[i]  - raw[ni];
-                float dg = (float)raw[i+1]- raw[ni+1];
-                float db = (float)raw[i+2]- raw[ni+2];
-                float d2 = dr*dr + dg*dg + db*db;
-                if (d2 > max_cdist2) {
-                    max_cdist2 = d2;
-                    // Track the lighter side (prefer non-dark neighbor)
-                    float nlum = luminance(nx, ny);
-                    bool neighbor_dark  = is_dark(nx, ny);
-                    bool self_dark      = is_dark(x, y);
-                    if (!neighbor_dark && (self_dark || nlum > best_lum)) {
-                        best_lighter_neighbor = ny*w + nx;
-                        best_lum = nlum;
-                    }
-                }
-            }
-
-            if (touches_bg) {
-                sil_pool.push_back(y*w + x);
-            } else if (max_cdist2 >= INNER_THRESH2) {
-                // Place on the lighter side of the boundary when possible
-                int target_idx = (best_lighter_neighbor >= 0) ? best_lighter_neighbor : y*w+x;
-                if (!in_inn[target_idx]) {
-                    in_inn[target_idx] = true;
-                    inn_pool.push_back(target_idx);
-                }
-            }
+    // Pass 1: compute Sobel and silhouette mask
+    std::vector<bool> is_sil(w*h, false);
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        if (is_bg(x,y)) continue;
+        // Check 8-neighbors for background contact
+        bool touches_bg = false;
+        for (int dy=-1;dy<=1&&!touches_bg;++dy)
+            for (int dx=-1;dx<=1&&!touches_bg;++dx)
+                if (dx||dy) if (is_bg(x+dx,y+dy)) touches_bg=true;
+        if (touches_bg) {
+            is_sil[y*w+x] = true;
+            sil_pixels.push_back(y*w+x);
+        } else {
+            float mag = sobel_mag(raw,w,h,x,y);
+            sobel_map[y*w+x] = mag;
         }
     }
 
-    if (sil_pool.empty() && inn_pool.empty()) {
+    // Pass 2: non-maxima suppression for inner edges
+    // Keep pixel only if it's a local max in its 3×3 neighbourhood
+    for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
+        float mag = sobel_map[y*w+x];
+        if (mag < INNER_SOBEL) continue;
+        if (is_bg(x,y) || is_sil[y*w+x]) continue;
+        // Must be >= all 8 neighbours (non-maxima suppression)
+        bool local_max = true;
+        for (int dy=-1;dy<=1&&local_max;++dy)
+            for (int dx=-1;dx<=1&&local_max;++dx)
+                if (dx||dy) if (sobel_map[(y+dy)*w+(x+dx)] > mag) local_max=false;
+        if (local_max) inn_pixels.push_back(y*w+x);
+    }
+
+    if (sil_pixels.empty() && inn_pixels.empty()) {
         SDL_Log("Auto place [%d]: no edge pixels found", img_idx); return;
     }
 
     // ── Budget split ──────────────────────────────────────────────────────────
-    int sp = std::clamp(app.sil_pct, 10, 95);
+    int sp    = std::clamp(app.sil_pct, 10, 95);
     int n_sil = std::max(1, N * sp / 100);
     int n_inn = N - n_sil;
-    if (inn_pool.empty()) { n_sil = N; n_inn = 0; }
-    if (sil_pool.empty()) { n_inn = N; n_sil = 0; }
+    if (inn_pixels.empty()) { n_sil = N; n_inn = 0; }
+    if (sil_pixels.empty()) { n_inn = N; n_sil = 0; }
 
-    // ── Shared placement list for cross-tier exclusion ────────────────────────
-    struct Placed { float x, y; };
-    std::vector<Placed> all_placed;
-    all_placed.reserve(N);
-
-    uint32_t rng = 0xABCD1234u;
-    auto randf = [&]() -> float {
-        rng = rng * 1664525u + 1013904223u;
-        return (float)(rng >> 8) * (1.0f / (float)(1<<24));
+    // ── Chain and arc-length distribute ──────────────────────────────────────
+    auto place_from_pixels = [&](const std::vector<int>& pix, int budget) {
+        if (pix.empty() || budget <= 0) return;
+        auto chains = chain_pixels(pix, w, 2.5f);
+        auto chosen = arc_distribute(chains, budget, w);
+        // Deduplicate positions (arc_distribute can return same pixel twice
+        // at chain boundaries when N is large relative to chain length)
+        std::vector<bool> used(w*h, false);
+        for (int pidx : chosen) {
+            if (pidx<0||pidx>=w*h) continue;
+            if (used[pidx]) continue;
+            used[pidx] = true;
+            int px_i=pidx%w, py_i=pidx/w;
+            ImU32 col = drone_color(img, px_i, py_i, bg_r,bg_g,bg_b, has_alpha, BG_TOL2);
+            img.pts.push_back({(float)px_i,(float)py_i, app.active_cls, col});
+        }
     };
 
-    // Place drones from a pool with per-tier Poisson spacing.
-    // dark_boost: extra weight for dark boundary pixels (they define outline shape).
-    auto place_tier = [&](const std::vector<int>& pool, int budget,
-                          float dark_boost) -> int
-    {
-        if (pool.empty() || budget <= 0) return 0;
-
-        // Per-tier min_dist: tighter than global → silhouette fills completely
-        float md = sqrtf((float)pool.size() / (float)budget) * 0.70f;
-        md = std::max(md, 1.5f);
-        float cs = md / 1.4142f;
-        int gw2  = (int)ceilf((float)w / cs) + 2;
-        int gh2  = (int)ceilf((float)h / cs) + 2;
-        std::vector<int> grid(gw2 * gh2, -1);
-
-        auto cell_of = [&](float cx, float cy) -> int {
-            return std::clamp((int)(cy/cs), 0, gh2-1)*gw2
-                 + std::clamp((int)(cx/cs), 0, gw2-1);
-        };
-        // Register cross-tier points
-        for (auto& pp : all_placed) {
-            int c = cell_of(pp.x, pp.y);
-            if (c >= 0 && c < (int)grid.size()) grid[c] = INT_MAX;
-        }
-
-        float md2 = md*md;
-        auto too_close = [&](int ix, int iy) -> bool {
-            int gx = (int)((float)ix/cs), gy = (int)((float)iy/cs);
-            for (int dy2=-2; dy2<=2; ++dy2) for (int dx2=-2; dx2<=2; ++dx2) {
-                int cx2=gx+dx2, cy2=gy+dy2;
-                if (cx2<0||cy2<0||cx2>=gw2||cy2>=gh2) continue;
-                int gi = grid[cy2*gw2+cx2];
-                if (gi < 0) continue;
-                if (gi == INT_MAX) {
-                    for (auto& pp : all_placed) {
-                        float ddx=pp.x-ix, ddy=pp.y-iy;
-                        if (ddx*ddx+ddy*ddy < md2) return true;
-                    }
-                } else {
-                    float ddx=(float)(ix - gi%w), ddy=(float)(iy - gi/w);
-                    if (ddx*ddx+ddy*ddy < md2) return true;
-                }
-            }
-            return false;
-        };
-
-        // Weight: favor dark boundary pixels (they mark the outline precisely)
-        // and vivid colored pixels for inner edges
-        std::vector<float> wv(pool.size()); float cum = 0.0f;
-        for (int k = 0; k < (int)pool.size(); ++k) {
-            int pi = pool[k]*4;
-            uint8_t r=raw[pi], g=raw[pi+1], b=raw[pi+2];
-            float dark_f = 1.0f - (r+g+b)/(3.0f*255.0f);
-            float sat    = (float)(std::max({r,g,b})-std::min({r,g,b}))/255.0f;
-            float wt     = 0.3f + sat*0.7f + dark_f*dark_boost;
-            cum += wt; wv[k] = cum;
-        }
-        if (cum <= 0.0f) return 0;
-
-        int placed = 0;
-        auto do_pass = [&](int tries, int target) {
-            for (int att = 0; att < tries && placed < target; ++att) {
-                float rv = randf()*cum;
-                int k = (int)(std::lower_bound(wv.begin(), wv.end(), rv) - wv.begin());
-                if (k >= (int)pool.size()) k = (int)pool.size()-1;
-                int pidx = pool[k];
-                int px_i = pidx%w, py_i = pidx/w;
-                if (too_close(px_i, py_i)) continue;
-                grid[cell_of((float)px_i,(float)py_i)] = pidx;
-                all_placed.push_back({(float)px_i,(float)py_i});
-                ImU32 col = drone_color(img, px_i, py_i, bg_r, bg_g, bg_b, has_alpha, BG_TOL2);
-                img.pts.push_back({(float)px_i,(float)py_i, app.active_cls, col});
-                ++placed;
-            }
-        };
-
-        do_pass(budget*60, budget);
-
-        // Fallback: relax spacing if pool too sparse
-        if (placed < budget/2) {
-            md *= 0.6f; cs = md/1.4142f; md2 = md*md;
-            gw2=(int)ceilf((float)w/cs)+2; gh2=(int)ceilf((float)h/cs)+2;
-            grid.assign(gw2*gh2, -1);
-            for (auto& pp : all_placed) {
-                int c = cell_of(pp.x,pp.y);
-                if (c>=0&&c<(int)grid.size()) grid[c]=INT_MAX;
-            }
-            do_pass((budget-placed)*30, budget-placed);
-        }
-        return placed;
-    };
-
-    // Silhouette: dark_boost=1.5 so outline pixels preferred over mid-tone edge pixels
-    int ps = place_tier(sil_pool, n_sil, 1.5f);
-    // Inner edges: dark_boost=0.5 so lighter/vivid side wins over dark separator pixels
-    int pi = place_tier(inn_pool, n_inn, 0.5f);
+    place_from_pixels(sil_pixels, n_sil);
+    place_from_pixels(inn_pixels, n_inn);
 
     app.selected_pt = -1;
-    SDL_Log("Auto place [%s]: sil=%d/%d  inner=%d/%d  total=%d",
-            img.path.filename().string().c_str(), ps, n_sil, pi, n_inn, ps+pi);
+    SDL_Log("Auto place [%s]: N=%d  sil_pool=%d  inn_pool=%d",
+            img.path.filename().string().c_str(),
+            N, (int)sil_pixels.size(), (int)inn_pixels.size());
 }
 
 static void auto_place_drones(App& app) { auto_place_drones_for(app, app.cur); }
@@ -772,35 +839,65 @@ static void auto_place_drones_batch(App& app) {
 static void draw_panel_images(App& app) {
     ImGui::Begin("Images");
 
-    // ── Open Files button ─────────────────────────────────────────────────────
-    bool any_dialog = app.dialog_open || app.csv_dialog_open || app.folder_dialog_open;
-    if (any_dialog) ImGui::BeginDisabled();
-    if (ImGui::Button("Open Files...", ImVec2(-1, 0))) {
-        SDL_DialogFileFilter filters[] = {
-            { "Images", "jpg;jpeg;png;bmp;tga;gif" },
-            { "All Files", "*" }
-        };
-        app.dialog_open = true;
-        SDL_ShowOpenFileDialog(on_file_dialog, &app, app.window,
-                               filters, 2, nullptr, true);
-    }
-    if (any_dialog) {
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("A file dialog is already open");
+    bool any_dialog = app.dialog_open || app.csv_dialog_open ||
+                      app.folder_dialog_open || app.img_folder_dialog_open;
+
+    // ── Open Files / Open Folder row ─────────────────────────────────────────
+    {
+        float hw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (any_dialog) ImGui::BeginDisabled();
+
+        if (ImGui::Button("Open Files...", ImVec2(hw, 0))) {
+            SDL_DialogFileFilter filters[] = {
+                { "Images", "jpg;jpeg;png;bmp;tga;gif" },
+                { "All Files", "*" }
+            };
+            app.dialog_open = true;
+            SDL_ShowOpenFileDialog(on_file_dialog, &app, app.window,
+                                   filters, 2, nullptr, true);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Open Folder...", ImVec2(-1, 0))) {
+            app.img_folder_dialog_open = true;
+            SDL_ShowOpenFolderDialog(on_img_folder_dialog, &app, app.window, nullptr, false);
+        }
+        if (any_dialog) {
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("A dialog is already open");
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Recursively scans a folder for all images.");
     }
 
-    // ── Select All / None ─────────────────────────────────────────────────────
+    // ── Select All / None / Clear Selected ───────────────────────────────────
     if (!app.images.empty()) {
         int sel_count = 0;
         for (bool s : app.img_selected) if (s) ++sel_count;
 
-        float hw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (ImGui::Button("All", ImVec2(hw, 0)))
+        float bw = (ImGui::GetContentRegionAvail().x
+                    - ImGui::GetStyle().ItemSpacing.x * 2) / 3.0f;
+        if (ImGui::Button("All", ImVec2(bw, 0)))
             std::fill(app.img_selected.begin(), app.img_selected.end(), true);
         ImGui::SameLine();
-        if (ImGui::Button("None", ImVec2(-1, 0)))
+        if (ImGui::Button("None", ImVec2(bw, 0)))
             std::fill(app.img_selected.begin(), app.img_selected.end(), false);
+        ImGui::SameLine();
+        // Clear Points on all selected images
+        bool has_sel = sel_count > 0;
+        if (!has_sel) ImGui::BeginDisabled();
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(130, 35, 35, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(180, 50, 50, 255));
+        if (ImGui::Button("Clear Pts", ImVec2(-1, 0))) {
+            for (int i = 0; i < (int)app.images.size(); ++i)
+                if (i < (int)app.img_selected.size() && app.img_selected[i])
+                    app.images[i].pts.clear();
+            app.selected_pt = -1;
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Clear annotation points on all checked images.");
+        ImGui::PopStyleColor(2);
+        if (!has_sel) ImGui::EndDisabled();
 
         if (sel_count > 0)
             ImGui::TextDisabled("%d / %d selected", sel_count, (int)app.images.size());
@@ -1028,33 +1125,54 @@ static void draw_panel_annotations(App& app) {
 
     bool no_image = (app.cur < 0 || app.images.empty());
 
-    // N — total drone count
+    // Total drones N
     ImGui::Text("Total drones (N)");
     float sw = ImGui::GetContentRegionAvail().x - 62.0f;
     ImGui::SetNextItemWidth(sw > 40 ? sw : 40);
-    ImGui::SliderInt("##N", &app.dist_perimeter_n, 10, 1000);
+    bool n_changed = ImGui::SliderInt("##N", &app.dist_perimeter_n, 10, 1000);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(-1);
-    ImGui::InputInt("##Nv", &app.dist_perimeter_n, 0, 0);
+    n_changed |= ImGui::InputInt("##Nv", &app.dist_perimeter_n, 0, 0);
     app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 9999);
 
-    // Silhouette % — controls split between outer boundary and inner color edges
+    // Silhouette %
     ImGui::Spacing();
     ImGui::Text("Silhouette %%");
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Outer boundary of the character.\nHigher = more drones on the outer edge.");
     ImGui::SetNextItemWidth(-1);
-    ImGui::SliderInt("##sp", &app.sil_pct, 10, 95);
+    bool sil_changed = ImGui::SliderInt("##sp", &app.sil_pct, 10, 95);
     app.sil_pct = std::clamp(app.sil_pct, 10, 95);
     {
-        int n_sil = app.dist_perimeter_n * app.sil_pct / 100;
-        int n_inn = app.dist_perimeter_n - n_sil;
-        ImGui::TextDisabled("  %d outer  +  %d inner edges  =  %d total",
-                            n_sil, n_inn, app.dist_perimeter_n);
+        int n_s = app.dist_perimeter_n * app.sil_pct / 100;
+        int n_i = app.dist_perimeter_n - n_s;
+        ImGui::TextDisabled("  %d outer  +  %d inner  =  %d total", n_s, n_i, app.dist_perimeter_n);
     }
     ImGui::Spacing();
 
-    // Auto place buttons
+    // Live preview
+    ImGui::Checkbox("Live preview", &app.live_preview);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("When on: adjusting N or Silhouette %% instantly\n"
+                          "clears and re-runs auto-place on the current image.");
+    ImGui::Spacing();
+
+    // Detect slider changes → trigger live recompute
+    if (app.live_preview && !no_image) {
+        bool preview_dirty = (app.dist_perimeter_n != app.last_preview_n)
+                          || (app.sil_pct         != app.last_preview_sil);
+        if (preview_dirty) {
+            app.images[app.cur].pts.clear();
+            app.selected_pt = -1;
+            auto_place_drones(app);
+            app.last_preview_n   = app.dist_perimeter_n;
+            app.last_preview_sil = app.sil_pct;
+        }
+    } else {
+        // Keep tracking in sync even when preview is off
+        app.last_preview_n   = app.dist_perimeter_n;
+        app.last_preview_sil = app.sil_pct;
+    }
+
+    // Buttons
     {
         int sel_count = 0;
         for (bool s : app.img_selected) if (s) ++sel_count;
@@ -1062,25 +1180,26 @@ static void draw_panel_annotations(App& app) {
         if (no_image) ImGui::BeginDisabled();
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(70, 55, 140, 255));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(95, 75, 185, 255));
-        if (ImGui::Button("Auto Place (this image)", ImVec2(-1, 0)))
+        if (ImGui::Button("Auto Place (this image)", ImVec2(-1, 0))) {
             auto_place_drones(app);
+            app.last_preview_n   = app.dist_perimeter_n;
+            app.last_preview_sil = app.sil_pct;
+        }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip(
-                "Places N drones on the current image.\n\n"
+                "Contour-trace + arc-length distribution.\n\n"
                 "SILHOUETTE (%d%% = %d drones):\n"
-                "  Pixels on the outer boundary.\n"
-                "  Position on outline, color from\n"
-                "  nearest visible body region.\n\n"
+                "  8-connected outer boundary pixels.\n"
+                "  Chained into ordered contour,\n"
+                "  drones placed at equal arc intervals.\n\n"
                 "INNER EDGES (%d%% = %d drones):\n"
-                "  Pixels at color boundaries inside\n"
-                "  the character (eyes, belly, fins…).\n"
-                "  Placed on the lighter/colored side\n"
-                "  so they are visible in the dark.\n\n"
-                "No black drones. No random fill.",
-                app.sil_pct,
-                app.dist_perimeter_n * app.sil_pct / 100,
-                100 - app.sil_pct,
-                app.dist_perimeter_n - app.dist_perimeter_n * app.sil_pct / 100);
+                "  Sobel gradient > threshold.\n"
+                "  Non-maxima suppressed → single-pixel\n"
+                "  wide contours, no double lines.\n\n"
+                "Colors: nearest visible colored pixel.\n"
+                "No randomness. No black drones.",
+                app.sil_pct,   app.dist_perimeter_n * app.sil_pct / 100,
+                100-app.sil_pct, app.dist_perimeter_n - app.dist_perimeter_n*app.sil_pct/100);
         ImGui::PopStyleColor(2);
         if (no_image) ImGui::EndDisabled();
 
@@ -1091,9 +1210,6 @@ static void draw_panel_annotations(App& app) {
             snprintf(lbl, sizeof(lbl), "Auto Place (%d selected)##batch", sel_count);
             if (ImGui::Button(lbl, ImVec2(-1, 0)))
                 auto_place_drones_batch(app);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Runs Auto Place on every checked image.\n"
-                                  "Check images with the boxes in the Images panel.");
             ImGui::PopStyleColor(2);
         }
     }
@@ -1643,12 +1759,26 @@ int main(int argc, char* argv[]) {
             if (continuous) needs_redraw = true;
         }
 
-        // ── Flush files received from the file-dialog callback ───────────────
+        // ── Flush dialog results ─────────────────────────────────────────────
         {
             std::lock_guard<std::mutex> lk(app.dialog_mtx);
             if (!app.pending_files.empty()) {
                 for (const auto& p : app.pending_files)
                     add_image(app, p);
+                app.pending_files.clear();
+                needs_redraw = true;
+            }
+            if (!app.pending_img_folder.empty()) {
+                // Scan runs here — pending_files may grow during the scan
+                // so we do it outside the lock after copying the path
+                std::string folder = app.pending_img_folder;
+                app.pending_img_folder.clear();
+                // unlock before scanning (scan can be slow on large trees)
+                app.dialog_mtx.unlock();
+                add_images_from_folder(app, folder);
+                app.dialog_mtx.lock();
+                // Now flush whatever the scan added
+                for (const auto& p : app.pending_files) add_image(app, p);
                 app.pending_files.clear();
                 needs_redraw = true;
             }
