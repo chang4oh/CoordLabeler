@@ -93,10 +93,18 @@ struct App {
     // File dialog — only one open at a time
     std::mutex               dialog_mtx;
     std::vector<std::string> pending_files;
-    bool                     dialog_open = false;  // guard against multiple dialogs
+    bool                     dialog_open        = false;
+    bool                     csv_dialog_open    = false;
+    bool                     folder_dialog_open = false;
+    std::string              pending_csv_load;     // path queued by csv dialog callback
+    std::string              pending_export_dir;   // path queued by folder dialog callback
 
     // Export
     char export_stem[256] = "annotations";
+    char export_dir[512]  = "";  // if non-empty, overrides base_path for CSV output
+
+    // Multi-image selection for batch operations
+    std::vector<bool> img_selected;  // one entry per image, synced by add/remove_image
 
     // ── Freehand draw mode ────────────────────────────────────────────────────
     // Strokes are stored per-image (ImageEntry::draw_strokes).
@@ -105,12 +113,12 @@ struct App {
     bool draw_is_drawing  = false;  // LMB currently held and painting a stroke
     bool eraser_mode      = false;  // LMB erases stroke points instead of drawing
     int  eraser_radius_px = 20;     // screen-pixel radius of the eraser circle
-    int  dist_perimeter_n = 64;     // N total drones for auto-place
-    bool auto_infill      = false;  // also place drones inside color regions (not just edges)
-    int  fill_pct         = 25;     // % of N allocated to fill when auto_infill is on
+    int  dist_perimeter_n = 200;    // N total drones for auto-place
+    bool auto_infill      = false;  // also place drones inside color regions
+    int  fill_pct         = 20;     // % of N allocated to fill when auto_infill is on
 
-    // Filesystem — CSV is anchored to launch directory unless stem is absolute
-    std::string base_path;  // executable directory — CSV always written here
+    // Filesystem — CSV is anchored to export_dir (or base_path) unless stem is absolute
+    std::string base_path;  // executable directory — fallback CSV location
 };
 
 // ── Pixel sampling ────────────────────────────────────────────────────────────
@@ -169,10 +177,26 @@ static void resample_point_colors(ImageEntry& entry) {
 static void SDLCALL on_file_dialog(void* userdata, const char* const* list, int /*filter*/) {
     App* app = static_cast<App*>(userdata);
     std::lock_guard<std::mutex> lk(app->dialog_mtx);
-    app->dialog_open = false;  // dialog is now closed regardless of outcome
+    app->dialog_open = false;
     if (!list) return;
     for (int i = 0; list[i] != nullptr; ++i)
         app->pending_files.emplace_back(list[i]);
+}
+
+static void SDLCALL on_folder_dialog(void* userdata, const char* const* list, int /*filter*/) {
+    App* app = static_cast<App*>(userdata);
+    std::lock_guard<std::mutex> lk(app->dialog_mtx);
+    app->folder_dialog_open = false;
+    if (list && list[0])
+        app->pending_export_dir = list[0];
+}
+
+static void SDLCALL on_csv_dialog(void* userdata, const char* const* list, int /*filter*/) {
+    App* app = static_cast<App*>(userdata);
+    std::lock_guard<std::mutex> lk(app->dialog_mtx);
+    app->csv_dialog_open = false;
+    if (list && list[0])
+        app->pending_csv_load = list[0];
 }
 
 // ── Image Utilities ───────────────────────────────────────────────────────────
@@ -218,6 +242,7 @@ static void add_image(App& app, const std::string& path_str) {
 
     bool first = app.images.empty();
     app.images.push_back(std::move(entry));
+    app.img_selected.push_back(false);   // new image starts unselected
     if (first || app.cur < 0) {
         app.cur = 0;
         app.pending_fit = true;
@@ -228,6 +253,8 @@ static void remove_image(App& app, int idx) {
     if (idx < 0 || idx >= (int)app.images.size()) return;
     SDL_DestroyTexture(app.images[idx].tex);
     app.images.erase(app.images.begin() + idx);
+    if (idx < (int)app.img_selected.size())
+        app.img_selected.erase(app.img_selected.begin() + idx);
     app.cur = std::min(app.cur, (int)app.images.size() - 1);
     app.selected_pt = -1;
     app.pending_fit  = true;
@@ -277,12 +304,15 @@ static std::vector<std::string> csv_split(const std::string& line) {
 // the currently-loaded images, then write fresh rows for every loaded image.
 // This means re-exporting updates in place and preserves unrelated rows.
 static void export_csv(const App& app) {
-    // If export_stem is already absolute, use it directly; otherwise anchor to
-    // the executable's directory so the CSV never lands in a random CWD.
+    // Build the output path: absolute stem wins; then export_dir; then base_path.
     fs::path stem(app.export_stem);
-    std::string path = (stem.is_absolute()
-        ? stem
-        : fs::path(app.base_path) / stem).string() + ".csv";
+    std::string path;
+    if (stem.is_absolute()) {
+        path = stem.string() + ".csv";
+    } else {
+        std::string dir = (app.export_dir[0] != '\0') ? app.export_dir : app.base_path;
+        path = (fs::path(dir) / stem).string() + ".csv";
+    }
 
     // Build a set of filenames we own so we can filter stale rows
     std::vector<std::string> owned;
@@ -343,9 +373,13 @@ static void export_csv(const App& app) {
 
 static void load_points_from_csv(App& app, ImageEntry& entry) {
     fs::path stem(app.export_stem);
-    std::string csv_path = (stem.is_absolute()
-        ? stem
-        : fs::path(app.base_path) / stem).string() + ".csv";
+    std::string csv_path;
+    if (stem.is_absolute()) {
+        csv_path = stem.string() + ".csv";
+    } else {
+        std::string dir = (app.export_dir[0] != '\0') ? app.export_dir : app.base_path;
+        csv_path = (fs::path(dir) / stem).string() + ".csv";
+    }
     std::ifstream in(csv_path);
     if (!in) return;  // no CSV yet — silently skip
 
@@ -384,6 +418,46 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
 
     if (!entry.pts.empty())
         SDL_Log("Loaded %d point(s) from CSV for %s", (int)entry.pts.size(), target.c_str());
+}
+
+// Load any CSV file and distribute its rows to already-loaded images by filename.
+static void apply_csv_to_images(App& app, const std::string& csv_path) {
+    std::ifstream in(csv_path);
+    if (!in) { SDL_Log("Cannot open CSV: %s", csv_path.c_str()); return; }
+
+    std::string line;
+    std::getline(in, line); // skip header
+    int total = 0;
+
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        auto fields = csv_split(line);
+        if (fields.size() < 6) continue;
+
+        const std::string& row_file = fields[0];
+        float x = 0, y = 0;
+        try { x = std::stof(fields[3]); y = std::stof(fields[4]); } catch (...) { continue; }
+        const std::string& cls_name = fields[5];
+
+        // Find matching image
+        ImageEntry* target_img = nullptr;
+        for (auto& img : app.images)
+            if (img.path.filename().string() == row_file) { target_img = &img; break; }
+        if (!target_img) continue;
+
+        // Find or register class
+        int cls_id = 0; bool found = false;
+        for (int i = 0; i < (int)app.classes.size(); ++i)
+            if (app.classes[i].name == cls_name) { cls_id = i; found = true; break; }
+        if (!found) { cls_id = (int)app.classes.size(); app.classes.push_back({cls_name, true}); }
+
+        target_img->pts.push_back({ x, y, cls_id });
+        ++total;
+    }
+
+    // Resample colors for all affected images
+    for (auto& img : app.images) resample_point_colors(img);
+    SDL_Log("Loaded CSV '%s': %d point(s) matched to loaded images", csv_path.c_str(), total);
 }
 
 // Forward declaration — defined after commit_draw_strokes
@@ -498,203 +572,265 @@ static ImU32 drone_color(const ImageEntry& img, int px, int py) {
     return IM_COL32(r, g, b, 255);
 }
 
-// ── Auto-place drones: two-pool importance-weighted Poisson disk sampling ─────
+// ── Auto-place drones: adaptive background + three-tier Poisson sampling ──────
 //
-// Pixel classification:
-//   edge pixel — any content pixel adjacent to background OR a significantly
-//                different color (≥35 Euclidean) OR that is itself near-black
-//                at a hard gradient edge. These form the perimeter pool.
-//   fill pixel — all other content pixels (non-bg, not on a boundary).
-//                Used only when auto_infill is enabled.
+// Background detection:
+//   PNG (any transparent pixel): background = alpha < 10
+//   JPEG (fully opaque): sample 6px border strip, compute mean → background =
+//     Euclidean distance from that mean < 45
 //
-// Budget:
-//   infill OFF → all N go to perimeter pool
-//   infill ON  → N*(100-fill_pct)% to perimeter, N*fill_pct% to fill
+// Pixel tiers:
+//   SILHOUETTE — content pixel whose 4-neighbor is background (outer boundary)
+//   INNER      — content pixel adjacent to a different-colored content pixel (≥28 dist)
+//   FILL       — all other content pixels
 //
-// Poisson disk constraint enforced across both passes so drones never stack.
-// Dark outline pixels get the color of the nearest surrounding colored region.
-static void auto_place_drones(App& app) {
-    if (app.cur < 0 || app.images.empty()) return;
-    auto& img = app.images[app.cur];
+// Each tier uses its OWN Poisson min_dist derived from that tier's pixel count,
+// so the silhouette is always densely covered regardless of image size.
+// Passes share a combined set for mutual exclusion.
+
+static void auto_place_drones_for(App& app, int img_idx) {
+    if (img_idx < 0 || img_idx >= (int)app.images.size()) return;
+    auto& img = app.images[img_idx];
     if (img.pixels.empty()) return;
 
     const int      w   = img.w, h = img.h;
     const uint8_t* raw = img.pixels.data();
     const int      N   = std::max(1, app.dist_perimeter_n);
 
-    auto is_bg_px = [&](int x, int y) -> bool {
+    // ── Step 1: Background detection ─────────────────────────────────────────
+    // Check if image has meaningful transparency
+    bool has_alpha = false;
+    for (int i = 3; i < w * h * 4; i += 4)
+        if (raw[i] < 200) { has_alpha = true; break; }
+
+    // For opaque images: estimate background from the 6px border
+    float bg_r = 0, bg_g = 0, bg_b = 0;
+    int   bg_n = 0;
+    if (!has_alpha) {
+        int bord = std::min(6, std::min(w, h) / 4);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                if (x >= bord && x < w - bord && y >= bord && y < h - bord) continue;
+                int i = (y * w + x) * 4;
+                bg_r += raw[i]; bg_g += raw[i+1]; bg_b += raw[i+2]; ++bg_n;
+            }
+        }
+        if (bg_n > 0) { bg_r /= bg_n; bg_g /= bg_n; bg_b /= bg_n; }
+    }
+    const float BG_TOL2 = 45.0f * 45.0f;
+
+    auto is_bg = [&](int x, int y) -> bool {
         if (x < 0 || y < 0 || x >= w || y >= h) return true;
         int i = (y * w + x) * 4;
-        return raw[i+3] < 10 || (raw[i] > 230 && raw[i+1] > 230 && raw[i+2] > 230);
+        if (has_alpha) return raw[i+3] < 10;
+        float dr = raw[i] - bg_r, dg = raw[i+1] - bg_g, db = raw[i+2] - bg_b;
+        return dr*dr + dg*dg + db*db < BG_TOL2;
     };
 
+    // ── Step 2: Classify pixels into three tiers ──────────────────────────────
     static const int DX4[] = {1,-1, 0, 0};
     static const int DY4[] = {0, 0, 1,-1};
+    const float COLOR_EDGE2 = 28.0f * 28.0f;
 
-    // ── Build two weight maps ─────────────────────────────────────────────────
-    std::vector<float> edge_w(w * h, 0.0f);   // perimeter / boundary pixels
-    std::vector<float> fill_w(w * h, 0.0f);   // interior fill pixels
-
-    long long edge_px = 0, fill_px = 0;
+    // Pixel index lists per tier
+    std::vector<int> sil_idx, inn_idx, fil_idx;
 
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
+            if (is_bg(x, y)) continue;
             int i = (y * w + x) * 4;
-            if (is_bg_px(x, y)) continue;
 
-            uint8_t r = raw[i], g = raw[i+1], b = raw[i+2];
-
-            // Max color gradient to any 4-neighbor
-            float max_grad = 0.0f;
-            bool  touches_bg = false;
+            bool touches_bg   = false;
+            float max_cdist2  = 0.0f;
             for (int d = 0; d < 4; ++d) {
                 int nx = x + DX4[d], ny = y + DY4[d];
-                if (is_bg_px(nx, ny)) { max_grad = 255.0f; touches_bg = true; continue; }
+                if (is_bg(nx, ny)) { touches_bg = true; continue; }
                 int ni = (ny * w + nx) * 4;
-                float dr = (float)r - raw[ni];
-                float dg = (float)g - raw[ni+1];
-                float db = (float)b - raw[ni+2];
-                float dist = sqrtf(dr*dr + dg*dg + db*db);
-                if (dist > max_grad) max_grad = dist;
+                float dr = (float)raw[i]  - raw[ni];
+                float dg = (float)raw[i+1]- raw[ni+1];
+                float db = (float)raw[i+2]- raw[ni+2];
+                float d2 = dr*dr + dg*dg + db*db;
+                if (d2 > max_cdist2) max_cdist2 = d2;
             }
 
-            bool is_dark    = (r < 80 && g < 80 && b < 80);
-            bool is_edge    = touches_bg || (max_grad > 35.0f);
-            bool is_outline = is_dark && (max_grad > 18.0f); // dark pixel at a hard edge
-
-            if (is_edge || is_outline) {
-                // Edge weight: outline pixels at hard edges get highest priority
-                float w_val = 1.0f + (max_grad / 40.0f);   // 1.0 – ~7.4 from gradient
-                if (is_outline)    w_val *= 2.5f;           // strong boost for outlines
-                if (touches_bg)    w_val *= 1.4f;           // outer silhouette matters most
-                edge_w[y * w + x] = w_val;
-                ++edge_px;
-            } else {
-                // Fill weight: proportional to color saturation so vivid regions
-                // get denser coverage than dull/grey areas
-                int maxc = std::max({r, g, b});
-                int minc = std::min({r, g, b});
-                float sat = (float)(maxc - minc) / 255.0f;
-                fill_w[y * w + x] = 0.3f + sat * 0.7f;
-                ++fill_px;
-            }
+            int pidx = y * w + x;
+            if (touches_bg)
+                sil_idx.push_back(pidx);
+            else if (max_cdist2 >= COLOR_EDGE2)
+                inn_idx.push_back(pidx);
+            else
+                fil_idx.push_back(pidx);
         }
     }
 
-    if (edge_px == 0 && fill_px == 0) { SDL_Log("Auto place: no content found"); return; }
-
-    // ── Budget split ──────────────────────────────────────────────────────────
-    int N_edge = N;
-    int N_fill = 0;
-    if (app.auto_infill && fill_px > 0) {
-        int fp = std::clamp(app.fill_pct, 5, 80);
-        N_fill = std::max(1, N * fp / 100);
-        N_edge = N - N_fill;
+    if (sil_idx.empty() && inn_idx.empty() && fil_idx.empty()) {
+        SDL_Log("Auto place [%d]: no content found", img_idx); return;
     }
-    N_edge = std::max(1, N_edge);
 
-    // ── CDF builder ──────────────────────────────────────────────────────────
-    auto build_cdf = [&](const std::vector<float>& wmap)
-        -> std::pair<std::vector<std::pair<float,int>>, float>
-    {
-        std::vector<std::pair<float,int>> cdf;
-        float cum = 0.0f;
-        for (int i = 0; i < w * h; ++i) {
-            if (wmap[i] <= 0.0f) continue;
-            cum += wmap[i];
-            cdf.push_back({ cum, i });
-        }
-        return { std::move(cdf), cum };
-    };
+    // ── Step 3: Budget split ──────────────────────────────────────────────────
+    int n_fil = 0;
+    if (app.auto_infill && !fil_idx.empty()) {
+        int fp = std::clamp(app.fill_pct, 5, 75);
+        n_fil = std::max(1, N * fp / 100);
+    }
+    int n_edge = N - n_fil;
+    // Split edge budget: 75% silhouette, 25% inner (adjust if one pool is tiny)
+    int n_sil = std::max(1, n_edge * 75 / 100);
+    int n_inn = n_edge - n_sil;
+    if (inn_idx.empty()) { n_sil += n_inn; n_inn = 0; }
+    if (sil_idx.empty()) { n_inn += n_sil; n_sil = 0; }
 
-    auto [ecdf, ecum] = build_cdf(edge_w);
-    auto [fcdf, fcum] = build_cdf(fill_w);
+    // ── Step 4: Shared all-points list for cross-tier exclusion ──────────────
+    // We rebuild the Poisson grid per tier with that tier's min_dist, but
+    // register previously placed points to prevent stacking across tiers.
+    struct PlacedPt { float x, y; };
+    std::vector<PlacedPt> all_placed;
+    all_placed.reserve(N);
 
-    // ── Poisson disk grid (shared between both passes) ────────────────────────
-    long long total_content = edge_px + fill_px;
-    float min_dist = sqrtf((float)total_content / (float)N) * 0.60f;
-    min_dist       = std::max(min_dist, 1.0f);
-    float cell_sz  = min_dist / 1.4142f;
-    int   gw       = (int)ceilf((float)w / cell_sz) + 2;
-    int   gh       = (int)ceilf((float)h / cell_sz) + 2;
-    std::vector<int> grid(gw * gh, -1);
-
-    auto to_cell = [&](float cx, float cy) -> int {
-        return std::clamp((int)(cy / cell_sz), 0, gh-1) * gw
-             + std::clamp((int)(cx / cell_sz), 0, gw-1);
-    };
-
-    auto too_close = [&](int ix, int iy) -> bool {
-        int gx = (int)((float)ix / cell_sz);
-        int gy = (int)((float)iy / cell_sz);
-        float md2 = min_dist * min_dist;
-        for (int dy2 = -2; dy2 <= 2; ++dy2) {
-            for (int dx2 = -2; dx2 <= 2; ++dx2) {
-                int cx2 = gx+dx2, cy2 = gy+dy2;
-                if (cx2<0||cy2<0||cx2>=gw||cy2>=gh) continue;
-                int idx = grid[cy2*gw+cx2];
-                if (idx < 0) continue;
-                float ddx = (float)(ix - idx % w);
-                float ddy = (float)(iy - idx / w);
-                if (ddx*ddx + ddy*ddy < md2) return true;
-            }
-        }
-        return false;
-    };
-
-    uint32_t rng = 0xDEADBEEFu;
+    uint32_t rng = 0xABCD1234u;
     auto randf = [&]() -> float {
         rng = rng * 1664525u + 1013904223u;
         return (float)(rng >> 8) * (1.0f / (float)(1 << 24));
     };
 
-    auto try_place_from = [&](
-        const std::vector<std::pair<float,int>>& cdf,
-        float cum, int target, int max_tries) -> int
+    auto place_tier = [&](const std::vector<int>& pool, int budget,
+                          float weight_dark_boost) -> int
     {
-        if (cdf.empty() || cum <= 0.0f || target <= 0) return 0;
+        if (pool.empty() || budget <= 0) return 0;
+
+        // Per-tier min_dist — tight for silhouette, proportional for others
+        float md = sqrtf((float)pool.size() / (float)budget) * 0.75f;
+        md = std::max(md, 1.0f);
+        float cs = md / 1.4142f;
+        int   gw2 = (int)ceilf((float)w / cs) + 2;
+        int   gh2 = (int)ceilf((float)h / cs) + 2;
+        std::vector<int> grid(gw2 * gh2, -1);
+
+        auto cell_of = [&](float cx, float cy) -> int {
+            return std::clamp((int)(cy / cs), 0, gh2-1) * gw2
+                 + std::clamp((int)(cx / cs), 0, gw2-1);
+        };
+
+        // Register already-placed points from previous tiers
+        for (auto& pp : all_placed) {
+            int c = cell_of(pp.x, pp.y);
+            if (c >= 0 && c < (int)grid.size()) grid[c] = 1;
+        }
+
+        float md2 = md * md;
+        auto too_close = [&](int ix, int iy) -> bool {
+            int gx = (int)((float)ix / cs);
+            int gy = (int)((float)iy / cs);
+            for (int dy2 = -2; dy2 <= 2; ++dy2) for (int dx2 = -2; dx2 <= 2; ++dx2) {
+                int cx2 = gx+dx2, cy2 = gy+dy2;
+                if (cx2<0||cy2<0||cx2>=gw2||cy2>=gh2) continue;
+                if (grid[cy2*gw2+cx2] < 0) continue;
+                // For cells holding exact pixel indices, check exact distance
+                int gi = grid[cy2*gw2+cx2];
+                if (gi == 1) {  // registered from previous tier (no exact coord)
+                    // approximate: check all placed points (slow but correct)
+                    for (auto& pp : all_placed) {
+                        float ddx = pp.x - ix, ddy = pp.y - iy;
+                        if (ddx*ddx + ddy*ddy < md2) return true;
+                    }
+                    return false;
+                }
+                float ddx = (float)(ix - gi % w);
+                float ddy = (float)(iy - gi / w);
+                if (ddx*ddx + ddy*ddy < md2) return true;
+            }
+            return false;
+        };
+
+        // Build weight vector for this tier
+        // Dark pixels get boosted weight (outlines)
+        std::vector<float> wv(pool.size());
+        float cum = 0.0f;
+        for (int k = 0; k < (int)pool.size(); ++k) {
+            int pidx = pool[k];
+            int i = pidx * 4;
+            uint8_t r = raw[i], g = raw[i+1], b = raw[i+2];
+            float dark = 1.0f - (r + g + b) / (3.0f * 255.0f);
+            float sat = (float)(std::max({r,g,b}) - std::min({r,g,b})) / 255.0f;
+            float wt = 0.4f + sat * 0.6f + dark * weight_dark_boost;
+            cum += wt;
+            wv[k] = cum;
+        }
+        if (cum <= 0.0f) return 0;
+
         int placed = 0;
-        for (int att = 0; att < max_tries && placed < target; ++att) {
+        int max_tries = budget * 60;
+        for (int att = 0; att < max_tries && placed < budget; ++att) {
             float rv = randf() * cum;
-            auto it = std::lower_bound(cdf.begin(), cdf.end(),
-                                       std::make_pair(rv, 0),
-                                       [](auto& a, auto& b){ return a.first < b.first; });
-            if (it == cdf.end()) it = std::prev(cdf.end());
-            int pidx = it->second;
+            int k = (int)(std::lower_bound(wv.begin(), wv.end(), rv) - wv.begin());
+            if (k >= (int)pool.size()) k = (int)pool.size() - 1;
+            int pidx = pool[k];
             int px_i = pidx % w, py_i = pidx / w;
             if (too_close(px_i, py_i)) continue;
-            grid[to_cell((float)px_i, (float)py_i)] = pidx;
+            grid[cell_of((float)px_i, (float)py_i)] = pidx;
+            all_placed.push_back({ (float)px_i, (float)py_i });
             ImU32 col = drone_color(img, px_i, py_i);
             img.pts.push_back({ (float)px_i, (float)py_i, app.active_cls, col });
             ++placed;
         }
+
+        // Fallback: relax spacing if pool doesn't have enough spread
+        if (placed < budget / 2 && !pool.empty()) {
+            md *= 0.55f; cs = md / 1.4142f; md2 = md * md;
+            gw2 = (int)ceilf((float)w / cs) + 2;
+            gh2 = (int)ceilf((float)h / cs) + 2;
+            grid.assign(gw2 * gh2, -1);
+            for (auto& pp : all_placed) {
+                int c = cell_of(pp.x, pp.y);
+                if (c >= 0 && c < (int)grid.size()) grid[c] = 1;
+            }
+            int extra_tries = (budget - placed) * 30;
+            for (int att = 0; att < extra_tries && placed < budget; ++att) {
+                float rv = randf() * cum;
+                int k = (int)(std::lower_bound(wv.begin(), wv.end(), rv) - wv.begin());
+                if (k >= (int)pool.size()) k = (int)pool.size() - 1;
+                int pidx = pool[k];
+                int px_i = pidx % w, py_i = pidx / w;
+                if (too_close(px_i, py_i)) continue;
+                grid[cell_of((float)px_i, (float)py_i)] = pidx;
+                all_placed.push_back({ (float)px_i, (float)py_i });
+                ImU32 col = drone_color(img, px_i, py_i);
+                img.pts.push_back({ (float)px_i, (float)py_i, app.active_cls, col });
+                ++placed;
+            }
+        }
         return placed;
     };
 
-    // ── Pass 1: perimeter / edge drones ──────────────────────────────────────
-    int ep = try_place_from(ecdf, ecum, N_edge, N_edge * 50);
-
-    // Fallback: relax spacing if not enough edge pixels to place N_edge
-    if (ep < N_edge && !ecdf.empty()) {
-        float min_dist2 = min_dist * 0.55f;
-        cell_sz  = min_dist2 / 1.4142f;
-        gw = (int)ceilf((float)w / cell_sz) + 2;
-        gh = (int)ceilf((float)h / cell_sz) + 2;
-        grid.assign(gw * gh, -1);
-        for (auto& pt : img.pts) {
-            int gc = to_cell(pt.x, pt.y);
-            if (gc >= 0 && gc < (int)grid.size())
-                grid[gc] = (int)pt.y * w + (int)pt.x;
-        }
-        ep += try_place_from(ecdf, ecum, N_edge - ep, (N_edge - ep) * 30);
-    }
-
-    // ── Pass 2: interior fill drones (optional) ───────────────────────────────
-    int fp = try_place_from(fcdf, fcum, N_fill, N_fill * 50);
+    // ── Step 5: Place each tier ───────────────────────────────────────────────
+    // Silhouette: dark boost 2.0 → outline pixels preferred over light edge pixels
+    int ps = place_tier(sil_idx, n_sil, 2.0f);
+    // Inner edges: moderate dark boost
+    int pi = place_tier(inn_idx, n_inn, 1.2f);
+    // Fill: no dark boost — prefer vivid colors
+    int pf = place_tier(fil_idx, n_fil, 0.0f);
 
     app.selected_pt = -1;
-    SDL_Log("Auto place: %d perimeter + %d fill = %d total  (min_dist=%.1fpx)",
-            ep, fp, ep + fp, min_dist);
+    SDL_Log("Auto place [%d %s]: sil=%d inn=%d fill=%d  total=%d/%d",
+            img_idx, img.path.filename().string().c_str(),
+            ps, pi, pf, ps+pi+pf, N);
+}
+
+static void auto_place_drones(App& app) {
+    auto_place_drones_for(app, app.cur);
+}
+
+static void auto_place_drones_batch(App& app) {
+    int count = 0;
+    for (int i = 0; i < (int)app.images.size(); ++i) {
+        if (i < (int)app.img_selected.size() && app.img_selected[i]) {
+            auto_place_drones_for(app, i);
+            ++count;
+        }
+    }
+    if (count == 0 && app.cur >= 0)   // fallback: current image
+        auto_place_drones_for(app, app.cur);
+    SDL_Log("Batch auto-place done: %d image(s)", count);
 }
 
 // ── Eraser ────────────────────────────────────────────────────────────────────
@@ -732,8 +868,9 @@ static void erase_strokes_at(App& app, float mx, float my) {
 static void draw_panel_images(App& app) {
     ImGui::Begin("Images");
 
-    // Disable button while a dialog is already open (prevents multiple Zenity instances)
-    if (app.dialog_open) ImGui::BeginDisabled();
+    // ── Open Files button ─────────────────────────────────────────────────────
+    bool any_dialog = app.dialog_open || app.csv_dialog_open || app.folder_dialog_open;
+    if (any_dialog) ImGui::BeginDisabled();
     if (ImGui::Button("Open Files...", ImVec2(-1, 0))) {
         SDL_DialogFileFilter filters[] = {
             { "Images", "jpg;jpeg;png;bmp;tga;gif" },
@@ -743,10 +880,26 @@ static void draw_panel_images(App& app) {
         SDL_ShowOpenFileDialog(on_file_dialog, &app, app.window,
                                filters, 2, nullptr, true);
     }
-    if (app.dialog_open) {
+    if (any_dialog) {
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("File dialog is already open");
+            ImGui::SetTooltip("A file dialog is already open");
+    }
+
+    // ── Select All / None ─────────────────────────────────────────────────────
+    if (!app.images.empty()) {
+        int sel_count = 0;
+        for (bool s : app.img_selected) if (s) ++sel_count;
+
+        float hw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (ImGui::Button("All", ImVec2(hw, 0)))
+            std::fill(app.img_selected.begin(), app.img_selected.end(), true);
+        ImGui::SameLine();
+        if (ImGui::Button("None", ImVec2(-1, 0)))
+            std::fill(app.img_selected.begin(), app.img_selected.end(), false);
+
+        if (sel_count > 0)
+            ImGui::TextDisabled("%d / %d selected", sel_count, (int)app.images.size());
     }
 
     ImGui::Separator();
@@ -758,35 +911,38 @@ static void draw_panel_images(App& app) {
                             "  use Open Files.");
     }
 
+    // Ensure img_selected is always in sync
+    while ((int)app.img_selected.size() < (int)app.images.size()) app.img_selected.push_back(false);
+
     for (int i = 0; i < (int)app.images.size(); ++i) {
         ImGui::PushID(i);
         const auto& img = app.images[i];
-        bool selected   = (i == app.cur);
+        bool is_cur = (i == app.cur);
 
-        // Truncate filename for display
+        // Checkbox for batch selection
+        bool sel = (i < (int)app.img_selected.size()) && app.img_selected[i];
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, IM_COL32(100, 200, 100, 255));
+        if (ImGui::Checkbox("##sel", &sel))
+            if (i < (int)app.img_selected.size()) app.img_selected[i] = sel;
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+
+        // Image name button
         std::string name = img.path.filename().string();
-        if (name.size() > 22) name = name.substr(0, 19) + "...";
+        if (name.size() > 20) name = name.substr(0, 17) + "...";
 
-        // Highlight active
-        if (selected) {
+        if (is_cur) {
             ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(60, 130, 230, 255));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(80, 150, 255, 255));
         } else {
             ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(45, 45, 48, 255));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 65, 70, 255));
         }
-
-        std::string btn = name + (img.pts.empty() ? "" : (" ●"))
-                                + "##img";
+        std::string btn = name + (img.pts.empty() ? "" : " ●") + "##img";
         if (ImGui::Button(btn.c_str(), ImVec2(-28, 22))) {
-            if (app.cur != i) {
-                app.cur         = i;
-                app.selected_pt = -1;
-                app.pending_fit = true;
-            }
+            if (app.cur != i) { app.cur = i; app.selected_pt = -1; app.pending_fit = true; }
         }
         ImGui::PopStyleColor(2);
-
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s\n%d × %d  |  %d point(s)",
                 img.path.string().c_str(), img.w, img.h, (int)img.pts.size());
@@ -801,15 +957,13 @@ static void draw_panel_images(App& app) {
             break;
         }
         ImGui::PopStyleColor(2);
-
         ImGui::PopID();
     }
 
-    // Navigation hint at bottom
     if (!app.images.empty()) {
         ImGui::Spacing();
         ImGui::Separator();
-        ImGui::TextDisabled("← → to navigate");
+        ImGui::TextDisabled("← → navigate  |  checkbox = select for batch");
     }
 
     ImGui::End();
@@ -1015,26 +1169,38 @@ static void draw_panel_annotations(App& app) {
         ImGui::Spacing();
 
         // ── Auto Place ────────────────────────────────────────────────────────
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 70,  55, 140, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 95,  75, 185, 255));
-        if (ImGui::Button("Auto Place Drones (N)", ImVec2(-1, 0)))
-            auto_place_drones(app);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(
-                "Places N drones using two-pool importance sampling:\n\n"
-                "PERIMETER (always, high priority):\n"
-                " • Outer silhouette edge\n"
-                " • Color-region boundaries (blue→sand, etc.)\n"
-                " • Cartoon black outline pixels\n"
-                "   (positioned on outline, colored from\n"
-                "    the nearest surrounding region)\n\n"
-                "FILL (optional, enable checkbox):\n"
-                " • Interior of each color region\n"
-                " • Density proportional to saturation\n\n"
-                "All drones maintain minimum spacing.\n"
-                "No black coordinates — outline drones\n"
-                "borrow the color of what they outline.");
-        ImGui::PopStyleColor(2);
+        {
+            int sel_count = 0;
+            for (bool s : app.img_selected) if (s) ++sel_count;
+
+            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 70,  55, 140, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 95,  75, 185, 255));
+            if (ImGui::Button("Auto Place (this image)", ImVec2(-1, 0)))
+                auto_place_drones(app);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip(
+                    "Places N drones on the current image:\n"
+                    " SILHOUETTE (75%%) — outer boundary, dark outlines\n"
+                    "   colored from nearest surrounding region\n"
+                    " INNER EDGES (25%%) — color region boundaries\n"
+                    " FILL (optional) — interior of color regions\n\n"
+                    "Per-tier spacing: silhouette always densely covered.\n"
+                    "Background auto-detected (alpha for PNG,\n"
+                    "border-color for JPEG).");
+            ImGui::PopStyleColor(2);
+
+            if (sel_count >= 2) {
+                ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 55,  90, 145, 255));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 75, 120, 185, 255));
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "Auto Place (%d selected)", sel_count);
+                if (ImGui::Button(lbl, ImVec2(-1, 0)))
+                    auto_place_drones_batch(app);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Runs Auto Place on every checked image.\nSelect images with the checkboxes in the Images panel.");
+                ImGui::PopStyleColor(2);
+            }
+        }
         ImGui::Spacing();
 
         // ── Draw / Eraser toggle ─────────────────────────────────────────────
@@ -1208,18 +1374,70 @@ static void draw_panel_annotations(App& app) {
 
     ImGui::EndChild();
 
-    // ── Export ────────────────────────────────────────────────────────────────
+    // ── Export / Import ───────────────────────────────────────────────────────
     ImGui::Spacing();
+    ImGui::SeparatorText("Export / Import");
+
+    // Output folder row
+    {
+        bool any_dialog = app.dialog_open || app.csv_dialog_open || app.folder_dialog_open;
+        char dir_display[64] = {};
+        if (app.export_dir[0] != '\0') {
+            // Show only the last path component for space
+            fs::path dp(app.export_dir);
+            std::string tail = dp.filename().string();
+            if (tail.empty()) tail = dp.string(); // root
+            if (tail.size() > 22) tail = "…" + tail.substr(tail.size() - 21);
+            snprintf(dir_display, sizeof(dir_display), "%s", tail.c_str());
+        } else {
+            snprintf(dir_display, sizeof(dir_display), "(exe dir)");
+        }
+
+        ImGui::Text("Dir:"); ImGui::SameLine();
+        ImGui::TextDisabled("%s", dir_display);
+        if (app.export_dir[0] != '\0' && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", app.export_dir);
+        ImGui::SameLine();
+        if (any_dialog) ImGui::BeginDisabled();
+        if (ImGui::SmallButton("Browse…")) {
+            app.folder_dialog_open = true;
+            SDL_ShowOpenFolderDialog(on_folder_dialog, &app, app.window, nullptr, false);
+        }
+        if (app.export_dir[0] != '\0') {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset")) app.export_dir[0] = '\0';
+        }
+        if (any_dialog) ImGui::EndDisabled();
+    }
+
+    // Filename stem
     ImGui::SetNextItemWidth(-1);
     ImGui::InputText("##stem", app.export_stem, sizeof(app.export_stem));
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Output filename stem (without .csv).\n"
-                          "Points are also loaded from this file on image open.");
+        ImGui::SetTooltip("Filename stem (no extension).\nFull path: <dir>/<stem>.csv");
 
+    // Export button
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(60, 80, 140, 255));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(80, 110, 180, 255));
     if (ImGui::Button("Export CSV", ImVec2(-1, 0))) export_csv(app);
     ImGui::PopStyleColor(2);
+
+    // Load CSV button
+    {
+        bool any_dialog = app.dialog_open || app.csv_dialog_open || app.folder_dialog_open;
+        if (any_dialog) ImGui::BeginDisabled();
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(50, 100, 80, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 135, 105, 255));
+        if (ImGui::Button("Load CSV onto Images", ImVec2(-1, 0))) {
+            app.csv_dialog_open = true;
+            SDL_DialogFileFilter filters[] = { { "CSV files", "csv" }, { "All Files", "*" } };
+            SDL_ShowOpenFileDialog(on_csv_dialog, &app, app.window, filters, 2, nullptr, false);
+        }
+        ImGui::PopStyleColor(2);
+        if (any_dialog) ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Open any CSV file and match its rows to\ncurrently-loaded images by filename.");
+    }
 
     ImGui::End();
 }
@@ -1759,6 +1977,17 @@ int main(int argc, char* argv[]) {
                 for (const auto& p : app.pending_files)
                     add_image(app, p);
                 app.pending_files.clear();
+                needs_redraw = true;
+            }
+            if (!app.pending_export_dir.empty()) {
+                snprintf(app.export_dir, sizeof(app.export_dir),
+                         "%s", app.pending_export_dir.c_str());
+                app.pending_export_dir.clear();
+                needs_redraw = true;
+            }
+            if (!app.pending_csv_load.empty()) {
+                apply_csv_to_images(app, app.pending_csv_load);
+                app.pending_csv_load.clear();
                 needs_redraw = true;
             }
         }
