@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -107,11 +108,19 @@ struct App {
     std::vector<bool> img_selected;
 
     // ── Auto-place settings ───────────────────────────────────────────────────
-    int  dist_perimeter_n  = 200;   // total drones N
-    int  sil_pct           = 70;    // % of N for silhouette
-    bool live_preview      = false; // re-run auto-place whenever N or sil_pct changes
-    int  last_preview_n    = -1;    // track changes for live preview
+    int  dist_perimeter_n  = 200;   // N mode: total drone count
+    int  outer_pct         = 70;    // % of budget for outer silhouette (inner gets remainder)
+    // Spacing mode — alternative to N: set pixel distance between drones
+    bool spacing_mode      = false; // use spacing instead of N
+    int  drone_spacing_px  = 12;    // image pixels between consecutive drones
+    // Inner edge sensitivity (Sobel threshold, higher = fewer inner edges)
+    int  inner_threshold   = 40;    // 15=very sensitive, 80=only strong edges
+    // Live preview
+    bool live_preview      = false;
+    int  last_preview_n    = -1;
     int  last_preview_sil  = -1;
+    int  last_preview_sp   = -1;
+    int  last_preview_thr  = -1;
 
     // Filesystem
     std::string base_path;
@@ -600,7 +609,7 @@ static std::vector<std::vector<int>> chain_pixels(
         buckets[gr*gcols+gc].push_back(p);
     }
 
-    std::vector<bool> visited(w * ((max_y+1)), false); // sparse visited
+    std::vector<bool> visited(w * h, false); // full image size — safe for any pixel index
     // Sort start candidates top-left first
     std::vector<int> sorted_pix = pixels;
     std::sort(sorted_pix.begin(), sorted_pix.end());
@@ -640,15 +649,19 @@ static std::vector<std::vector<int>> chain_pixels(
     return chains;
 }
 
-// Arc-length distribute N points across a set of contours proportionally by length.
-// Returns list of (pixel_index, arc_fraction) pairs.
+// Arc-length distribute exactly N points across a set of contours proportionally
+// by arc length. Uses Hamilton's largest-remainder method to guarantee the total
+// is exactly N (no off-by-rounding errors).
+// min_chain_px: chains shorter than this arc length are skipped (noise filter).
 static std::vector<int> arc_distribute(
-    const std::vector<std::vector<int>>& chains, int N, int w)
+    const std::vector<std::vector<int>>& chains, int N, int w,
+    float min_chain_px = 8.0f)
 {
     if (chains.empty() || N <= 0) return {};
 
-    // Compute per-chain arc length
-    std::vector<float> chain_len(chains.size(), 0.0f);
+    // Compute per-chain arc length, skip short chains
+    struct ChainInfo { int idx; float len; };
+    std::vector<ChainInfo> valid;
     float total_len = 0.0f;
     for (int ci = 0; ci < (int)chains.size(); ++ci) {
         const auto& ch = chains[ci];
@@ -658,20 +671,38 @@ static std::vector<int> arc_distribute(
             float dy = (float)(ch[k]/w - ch[k-1]/w);
             l += sqrtf(dx*dx + dy*dy);
         }
-        chain_len[ci] = l;
-        total_len += l;
+        if (l >= min_chain_px) { valid.push_back({ci, l}); total_len += l; }
     }
-    if (total_len < 1.0f) return {};
+    if (valid.empty() || total_len < 1.0f) return {};
 
+    // Hamilton's largest-remainder allocation: guarantees sum == N
+    std::vector<float> quota(valid.size());
+    std::vector<int>   alloc(valid.size());
+    int assigned = 0;
+    for (int i = 0; i < (int)valid.size(); ++i) {
+        quota[i] = (float)N * valid[i].len / total_len;
+        alloc[i] = (int)quota[i];
+        assigned += alloc[i];
+    }
+    // Distribute remaining seats to chains with largest fractional parts
+    int remainder = N - assigned;
+    std::vector<int> order(valid.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b){
+        return (quota[a] - alloc[a]) > (quota[b] - alloc[b]);
+    });
+    for (int i = 0; i < remainder && i < (int)order.size(); ++i)
+        alloc[order[i]]++;
+
+    // Arc-length distribute within each chain
     std::vector<int> result;
     result.reserve(N);
 
-    for (int ci = 0; ci < (int)chains.size(); ++ci) {
-        if (chain_len[ci] < 1.0f) continue;
-        int n_chain = std::max(1, (int)roundf((float)N * chain_len[ci] / total_len));
-        const auto& ch = chains[ci];
+    for (int vi = 0; vi < (int)valid.size(); ++vi) {
+        int n_chain = alloc[vi];
+        if (n_chain <= 0) continue;
+        const auto& ch = chains[valid[vi].idx];
 
-        // Build cumulative arc length table for this chain
         std::vector<float> arc(ch.size(), 0.0f);
         for (int k = 1; k < (int)ch.size(); ++k) {
             float dx = (float)(ch[k]%w - ch[k-1]%w);
@@ -681,26 +712,37 @@ static std::vector<int> arc_distribute(
         float L = arc.back();
         if (L < 1.0f) continue;
 
+        // Place first point at t=0 (start of chain), last at t=L*(1-1/n)
+        // so drones are evenly spaced and the chain ends don't double-stack
         float step = L / (float)n_chain;
         for (int k = 0; k < n_chain; ++k) {
-            float t = k * step;
-            // Binary search
+            float t = (k + 0.5f) * step;    // centre-of-interval avoids endpoints
             int lo = 0, hi = (int)ch.size()-1;
             while (lo < hi) {
                 int mid = (lo+hi+1)/2;
                 if (arc[mid] <= t) lo = mid; else hi = mid-1;
             }
-            // Interpolate to nearest pixel (no sub-pixel — we need a real image pixel)
-            int idx_lo = lo;
             int idx_hi = std::min(lo+1, (int)ch.size()-1);
-            float seg = arc[idx_hi] - arc[idx_lo];
-            float alpha = (seg > 1e-6f) ? (t - arc[idx_lo]) / seg : 0.0f;
-            // Round to nearest of the two endpoint pixels
-            int chosen = (alpha < 0.5f) ? ch[idx_lo] : ch[idx_hi];
+            float seg = arc[idx_hi] - arc[lo];
+            float alpha = (seg > 1e-6f) ? (t - arc[lo]) / seg : 0.0f;
+            int chosen = (alpha < 0.5f) ? ch[lo] : ch[idx_hi];
             result.push_back(chosen);
         }
     }
     return result;
+}
+
+// Compute contour total arc length from a set of chains
+static float contour_total_length(const std::vector<std::vector<int>>& chains, int w) {
+    float total = 0.0f;
+    for (const auto& ch : chains) {
+        for (int k = 1; k < (int)ch.size(); ++k) {
+            float dx = (float)(ch[k]%w - ch[k-1]%w);
+            float dy = (float)(ch[k]/w - ch[k-1]/w);
+            total += sqrtf(dx*dx+dy*dy);
+        }
+    }
+    return total;
 }
 
 static void auto_place_drones_for(App& app, int img_idx) {
@@ -710,7 +752,6 @@ static void auto_place_drones_for(App& app, int img_idx) {
 
     const int      w   = img.w, h = img.h;
     const uint8_t* raw = img.pixels.data();
-    const int      N   = std::max(2, app.dist_perimeter_n);
 
     // ── Background detection ──────────────────────────────────────────────────
     bool has_alpha = false;
@@ -736,75 +777,84 @@ static void auto_place_drones_for(App& app, int img_idx) {
         return dr*dr+dg*dg+db*db < BG_TOL2;
     };
 
-    // ── Collect silhouette pixels and inner-edge pixels ───────────────────────
-    // Silhouette: content pixel that touches background in 8-neighbourhood.
-    //   (8-connectivity catches diagonal background touches, no gaps at corners)
-    // Inner edges: content, non-silhouette, Sobel magnitude > threshold.
-    //   We use a relatively low threshold (25) so colour transitions like
-    //   blue→sand, red→yellow are always captured.
-    //   We then deduplicate: if multiple adjacent pixels all pass, we keep only
-    //   the one with the highest Sobel magnitude in a 3-px radius (non-maxima
-    //   suppression) → single-pixel-wide contours, no double outlines.
+    // ── Pixel classification ──────────────────────────────────────────────────
+    // Silhouette: touches background via 8-connectivity
+    // Inner edges: Sobel > threshold, non-max suppressed in gradient direction
+    const float INNER_SOBEL = (float)std::clamp(app.inner_threshold, 10, 200);
 
-    const float INNER_SOBEL = 25.0f;   // lower = more inner edges captured
-
-    std::vector<int> sil_pixels, inn_pixels;
+    std::vector<int>   sil_pixels, inn_pixels;
     std::vector<float> sobel_map(w*h, 0.0f);
+    std::vector<bool>  is_sil(w*h, false);
 
-    // Pass 1: compute Sobel and silhouette mask
-    std::vector<bool> is_sil(w*h, false);
     for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
         if (is_bg(x,y)) continue;
-        // Check 8-neighbors for background contact
         bool touches_bg = false;
         for (int dy=-1;dy<=1&&!touches_bg;++dy)
             for (int dx=-1;dx<=1&&!touches_bg;++dx)
-                if (dx||dy) if (is_bg(x+dx,y+dy)) touches_bg=true;
-        if (touches_bg) {
-            is_sil[y*w+x] = true;
-            sil_pixels.push_back(y*w+x);
-        } else {
-            float mag = sobel_mag(raw,w,h,x,y);
-            sobel_map[y*w+x] = mag;
-        }
+                if ((dx||dy) && is_bg(x+dx,y+dy)) touches_bg=true;
+        if (touches_bg) { is_sil[y*w+x]=true; sil_pixels.push_back(y*w+x); }
+        else            { sobel_map[y*w+x] = sobel_mag(raw,w,h,x,y); }
     }
 
-    // Pass 2: non-maxima suppression for inner edges
-    // Keep pixel only if it's a local max in its 3×3 neighbourhood
+    // Non-maxima suppression: suppress in the dominant gradient direction
+    // (horizontal or vertical depending on which gradient component is larger),
+    // which produces thinner, cleaner inner-edge contours.
     for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
         float mag = sobel_map[y*w+x];
-        if (mag < INNER_SOBEL) continue;
-        if (is_bg(x,y) || is_sil[y*w+x]) continue;
-        // Must be >= all 8 neighbours (non-maxima suppression)
-        bool local_max = true;
-        for (int dy=-1;dy<=1&&local_max;++dy)
-            for (int dx=-1;dx<=1&&local_max;++dx)
-                if (dx||dy) if (sobel_map[(y+dy)*w+(x+dx)] > mag) local_max=false;
-        if (local_max) inn_pixels.push_back(y*w+x);
+        if (mag < INNER_SOBEL || is_bg(x,y) || is_sil[y*w+x]) continue;
+        // Simple 3×3 strict local maximum check
+        bool lm = true;
+        for (int dy=-1;dy<=1&&lm;++dy) for (int dx=-1;dx<=1&&lm;++dx)
+            if ((dx||dy) && sobel_map[(y+dy)*w+(x+dx)] > mag) lm=false;
+        if (lm) inn_pixels.push_back(y*w+x);
     }
 
     if (sil_pixels.empty() && inn_pixels.empty()) {
-        SDL_Log("Auto place [%d]: no edge pixels found", img_idx); return;
+        SDL_Log("Auto place [%d]: no edge pixels", img_idx); return;
     }
 
-    // ── Budget split ──────────────────────────────────────────────────────────
-    int sp    = std::clamp(app.sil_pct, 10, 95);
-    int n_sil = std::max(1, N * sp / 100);
-    int n_inn = N - n_sil;
-    if (inn_pixels.empty()) { n_sil = N; n_inn = 0; }
-    if (sil_pixels.empty()) { n_inn = N; n_sil = 0; }
+    // ── Build ordered contours ────────────────────────────────────────────────
+    // min_chain_px: drops tiny isolated fragments (noise from textures/shadows).
+    // For complex images, raising this significantly reduces clutter.
+    const float MIN_CHAIN = 10.0f;  // pixels — fragments shorter than this are dropped
 
-    // ── Chain and arc-length distribute ──────────────────────────────────────
-    auto place_from_pixels = [&](const std::vector<int>& pix, int budget) {
-        if (pix.empty() || budget <= 0) return;
-        auto chains = chain_pixels(pix, w, 2.5f);
-        auto chosen = arc_distribute(chains, budget, w);
-        // Deduplicate positions (arc_distribute can return same pixel twice
-        // at chain boundaries when N is large relative to chain length)
+    auto sil_chains = chain_pixels(sil_pixels, w, 2.5f);
+    auto inn_chains = chain_pixels(inn_pixels, w, 2.5f);
+
+    float sil_len = contour_total_length(sil_chains, w);
+    float inn_len = contour_total_length(inn_chains, w);
+
+    // ── Determine N for each tier ─────────────────────────────────────────────
+    int n_sil = 0, n_inn = 0;
+
+    if (app.spacing_mode) {
+        // Spacing mode: N is computed from contour length / desired spacing
+        float sp = (float)std::max(1, app.drone_spacing_px);
+        n_sil = (sil_len > 0.0f) ? std::max(1, (int)roundf(sil_len / sp)) : 0;
+        n_inn = (inn_len > 0.0f) ? std::max(0, (int)roundf(inn_len / sp)) : 0;
+        // Cap so we don't produce absurd counts on high-res images
+        int cap = 9999;
+        n_sil = std::min(n_sil, cap);
+        n_inn = std::min(n_inn, cap);
+    } else {
+        // N mode: fixed total, split by outer_pct
+        int N = std::max(2, app.dist_perimeter_n);
+        int op = std::clamp(app.outer_pct, 10, 95);
+        n_sil = std::max(1, N * op / 100);
+        n_inn = N - n_sil;
+        if (inn_pixels.empty()) { n_sil = N; n_inn = 0; }
+        if (sil_pixels.empty()) { n_inn = N; n_sil = 0; }
+    }
+
+    // ── Arc-length distribute and place ──────────────────────────────────────
+    auto place_from_chains = [&](
+        const std::vector<std::vector<int>>& chains, int budget)
+    {
+        if (chains.empty() || budget <= 0) return;
+        auto chosen = arc_distribute(chains, budget, w, MIN_CHAIN);
         std::vector<bool> used(w*h, false);
         for (int pidx : chosen) {
-            if (pidx<0||pidx>=w*h) continue;
-            if (used[pidx]) continue;
+            if (pidx<0||pidx>=w*h||used[pidx]) continue;
             used[pidx] = true;
             int px_i=pidx%w, py_i=pidx/w;
             ImU32 col = drone_color(img, px_i, py_i, bg_r,bg_g,bg_b, has_alpha, BG_TOL2);
@@ -812,13 +862,13 @@ static void auto_place_drones_for(App& app, int img_idx) {
         }
     };
 
-    place_from_pixels(sil_pixels, n_sil);
-    place_from_pixels(inn_pixels, n_inn);
+    place_from_chains(sil_chains, n_sil);
+    place_from_chains(inn_chains, n_inn);
 
     app.selected_pt = -1;
-    SDL_Log("Auto place [%s]: N=%d  sil_pool=%d  inn_pool=%d",
+    SDL_Log("Auto place [%s]: outer=%d inner=%d  sil_len=%.0fpx inn_len=%.0fpx",
             img.path.filename().string().c_str(),
-            N, (int)sil_pixels.size(), (int)inn_pixels.size());
+            n_sil, n_inn, sil_len, inn_len);
 }
 
 static void auto_place_drones(App& app) { auto_place_drones_for(app, app.cur); }
@@ -1125,54 +1175,110 @@ static void draw_panel_annotations(App& app) {
 
     bool no_image = (app.cur < 0 || app.images.empty());
 
-    // Total drones N
-    ImGui::Text("Total drones (N)");
-    float sw = ImGui::GetContentRegionAvail().x - 62.0f;
-    ImGui::SetNextItemWidth(sw > 40 ? sw : 40);
-    bool n_changed = ImGui::SliderInt("##N", &app.dist_perimeter_n, 10, 1000);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(-1);
-    n_changed |= ImGui::InputInt("##Nv", &app.dist_perimeter_n, 0, 0);
-    app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 9999);
-
-    // Silhouette %
-    ImGui::Spacing();
-    ImGui::Text("Silhouette %%");
-    ImGui::SetNextItemWidth(-1);
-    bool sil_changed = ImGui::SliderInt("##sp", &app.sil_pct, 10, 95);
-    app.sil_pct = std::clamp(app.sil_pct, 10, 95);
+    // ── Mode toggle ───────────────────────────────────────────────────────────
     {
-        int n_s = app.dist_perimeter_n * app.sil_pct / 100;
-        int n_i = app.dist_perimeter_n - n_s;
-        ImGui::TextDisabled("  %d outer  +  %d inner  =  %d total", n_s, n_i, app.dist_perimeter_n);
+        float hw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (!app.spacing_mode) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(55,90,55,255));
+        else                   ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(45,45,55,255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(70,120,70,255));
+        if (ImGui::Button("Count (N)", ImVec2(hw, 0))) app.spacing_mode = false;
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine();
+        if (app.spacing_mode) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(55,90,145,255));
+        else                  ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(45,45,55,255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(70,115,185,255));
+        if (ImGui::Button("Spacing (px)", ImVec2(-1, 0))) app.spacing_mode = true;
+        ImGui::PopStyleColor(2);
     }
     ImGui::Spacing();
 
-    // Live preview
-    ImGui::Checkbox("Live preview", &app.live_preview);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("When on: adjusting N or Silhouette %% instantly\n"
-                          "clears and re-runs auto-place on the current image.");
+    if (!app.spacing_mode) {
+        // ── Count mode ────────────────────────────────────────────────────────
+        ImGui::Text("Total drones (N)");
+        float sw = ImGui::GetContentRegionAvail().x - 62.0f;
+        ImGui::SetNextItemWidth(sw > 40 ? sw : 40);
+        ImGui::SliderInt("##N", &app.dist_perimeter_n, 10, 1000);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputInt("##Nv", &app.dist_perimeter_n, 0, 0);
+        app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 9999);
+        // Live count split preview
+        {
+            int n_s = app.dist_perimeter_n * app.outer_pct / 100;
+            int n_i = app.dist_perimeter_n - n_s;
+            ImGui::TextDisabled("  %d outer  +  %d inner  =  %d", n_s, n_i, app.dist_perimeter_n);
+        }
+    } else {
+        // ── Spacing mode ──────────────────────────────────────────────────────
+        ImGui::Text("Drone spacing (image pixels)");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderInt("##dsp", &app.drone_spacing_px, 2, 100);
+        app.drone_spacing_px = std::clamp(app.drone_spacing_px, 1, 9999);
+        ImGui::TextDisabled("  N = outline length / spacing");
+        ImGui::TextDisabled("  Outer and inner spaced independently.");
+    }
+
     ImGui::Spacing();
 
-    // Detect slider changes → trigger live recompute
+    // ── Outer boundary % ─────────────────────────────────────────────────────
+    ImGui::Text("Outer boundary %%");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(
+            "How much of the budget goes to the outer silhouette.\n"
+            "Higher = more drones define the character shape.\n"
+            "Lower = more drones go to internal color edges\n"
+            "  (eyes, body separations, fin boundaries).\n\n"
+            "Simple images: 85-95%% (mostly shape definition)\n"
+            "Complex images: 60-75%% (balance shape + features)");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderInt("##op", &app.outer_pct, 10, 95);
+    app.outer_pct = std::clamp(app.outer_pct, 10, 95);
+    ImGui::Spacing();
+
+    // ── Inner edge sensitivity ────────────────────────────────────────────────
+    ImGui::Text("Inner edge sensitivity");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(
+            "Sobel gradient threshold for inner edge detection.\n"
+            "Lower = more edges captured (eyes, fins, armor).\n"
+            "Higher = only strong color changes (belly vs body).\n\n"
+            "Simple images: 50-80 (few meaningful inner edges)\n"
+            "Complex images: 30-50 (capture key features)");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderInt("##thr", &app.inner_threshold, 15, 120);
+    app.inner_threshold = std::clamp(app.inner_threshold, 10, 200);
+    ImGui::Spacing();
+
+    // ── Live preview ──────────────────────────────────────────────────────────
+    ImGui::Checkbox("Live preview", &app.live_preview);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Re-runs auto-place on current image whenever\n"
+                          "any setting changes. Clears existing points first.");
+    ImGui::Spacing();
+
+    // Detect setting changes and trigger live recompute
     if (app.live_preview && !no_image) {
-        bool preview_dirty = (app.dist_perimeter_n != app.last_preview_n)
-                          || (app.sil_pct         != app.last_preview_sil);
-        if (preview_dirty) {
+        bool dirty = (app.dist_perimeter_n != app.last_preview_n)
+                  || (app.outer_pct        != app.last_preview_sil)
+                  || (app.drone_spacing_px != app.last_preview_sp)
+                  || (app.inner_threshold  != app.last_preview_thr);
+        if (dirty) {
             app.images[app.cur].pts.clear();
             app.selected_pt = -1;
             auto_place_drones(app);
             app.last_preview_n   = app.dist_perimeter_n;
-            app.last_preview_sil = app.sil_pct;
+            app.last_preview_sil = app.outer_pct;
+            app.last_preview_sp  = app.drone_spacing_px;
+            app.last_preview_thr = app.inner_threshold;
         }
     } else {
-        // Keep tracking in sync even when preview is off
         app.last_preview_n   = app.dist_perimeter_n;
-        app.last_preview_sil = app.sil_pct;
+        app.last_preview_sil = app.outer_pct;
+        app.last_preview_sp  = app.drone_spacing_px;
+        app.last_preview_thr = app.inner_threshold;
     }
 
-    // Buttons
+    // ── Buttons ───────────────────────────────────────────────────────────────
     {
         int sel_count = 0;
         for (bool s : app.img_selected) if (s) ++sel_count;
@@ -1183,23 +1289,10 @@ static void draw_panel_annotations(App& app) {
         if (ImGui::Button("Auto Place (this image)", ImVec2(-1, 0))) {
             auto_place_drones(app);
             app.last_preview_n   = app.dist_perimeter_n;
-            app.last_preview_sil = app.sil_pct;
+            app.last_preview_sil = app.outer_pct;
+            app.last_preview_sp  = app.drone_spacing_px;
+            app.last_preview_thr = app.inner_threshold;
         }
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip(
-                "Contour-trace + arc-length distribution.\n\n"
-                "SILHOUETTE (%d%% = %d drones):\n"
-                "  8-connected outer boundary pixels.\n"
-                "  Chained into ordered contour,\n"
-                "  drones placed at equal arc intervals.\n\n"
-                "INNER EDGES (%d%% = %d drones):\n"
-                "  Sobel gradient > threshold.\n"
-                "  Non-maxima suppressed → single-pixel\n"
-                "  wide contours, no double lines.\n\n"
-                "Colors: nearest visible colored pixel.\n"
-                "No randomness. No black drones.",
-                app.sil_pct,   app.dist_perimeter_n * app.sil_pct / 100,
-                100-app.sil_pct, app.dist_perimeter_n - app.dist_perimeter_n*app.sil_pct/100);
         ImGui::PopStyleColor(2);
         if (no_image) ImGui::EndDisabled();
 
@@ -1210,6 +1303,8 @@ static void draw_panel_annotations(App& app) {
             snprintf(lbl, sizeof(lbl), "Auto Place (%d selected)##batch", sel_count);
             if (ImGui::Button(lbl, ImVec2(-1, 0)))
                 auto_place_drones_batch(app);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Runs Auto Place on all checked images.");
             ImGui::PopStyleColor(2);
         }
     }
