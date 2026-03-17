@@ -108,19 +108,28 @@ struct App {
     std::vector<bool> img_selected;
 
     // ── Auto-place settings ───────────────────────────────────────────────────
-    int  dist_perimeter_n  = 200;   // N mode: total drone count
-    int  outer_pct         = 70;    // % of budget for outer silhouette (inner gets remainder)
-    // Spacing mode — alternative to N: set pixel distance between drones
-    bool spacing_mode      = false; // use spacing instead of N
-    int  drone_spacing_px  = 12;    // image pixels between consecutive drones
-    // Inner edge sensitivity (Sobel threshold, higher = fewer inner edges)
-    int  inner_threshold   = 40;    // 15=very sensitive, 80=only strong edges
+    int  dist_perimeter_n  = 200;
+    int  outer_pct         = 70;
+    bool spacing_mode      = false;
+    int  drone_spacing_px  = 12;
+    int  inner_threshold   = 40;
+    // Smart Mode — auto-derives all parameters from image analysis
+    bool smart_mode        = true;
     // Live preview
     bool live_preview      = false;
     int  last_preview_n    = -1;
     int  last_preview_sil  = -1;
     int  last_preview_sp   = -1;
     int  last_preview_thr  = -1;
+    bool last_preview_smart = false;
+    // Last auto-analysis result (shown in UI)
+    float last_complexity   = -1.0f;  // -1 = not yet analyzed
+    int   last_auto_outer   = 70;
+    int   last_auto_thr     = 40;
+    float last_auto_chain   = 10.0f;
+    int   last_hue_buckets  = 0;
+    float last_inner_ratio  = 0.0f;
+    float last_roughness    = 0.0f;
 
     // Filesystem
     std::string base_path;
@@ -732,8 +741,104 @@ static std::vector<int> arc_distribute(
     return result;
 }
 
-// Compute contour total arc length from a set of chains
-static float contour_total_length(const std::vector<std::vector<int>>& chains, int w) {
+// ── Image complexity analysis ─────────────────────────────────────────────────
+// Returns a complexity score [0=simple, 1=very complex] and derived parameters.
+// Metrics:
+//   inner_ratio  — inner edge pixel count / silhouette pixel count
+//                  High = lots of internal structure (armor, fins, spikes)
+//   color_score  — number of distinct hue buckets in colorful content pixels
+//                  High = many separate colored regions
+//   roughness    — silhouette pixel count / sqrt(content pixels)
+//                  High = spiky/jagged outline (weapons, spines, leaves)
+//
+// All three are normalized 0–1 and weighted into a single composite score.
+// Derived parameters are tuned to give drone-show-optimal results per tier.
+struct ComplexityResult {
+    float score;       // 0.0 = simple, 1.0 = very complex
+    int   outer_pct;   // recommended outer boundary %
+    int   thr;         // recommended Sobel threshold
+    float min_chain;   // recommended min chain length (px)
+    // Debug breakdown
+    int   hue_buckets;
+    float inner_ratio;
+    float roughness;
+};
+
+static ComplexityResult analyze_image_complexity(
+    const uint8_t* raw, int w, int h,
+    const std::vector<int>& sil_pixels,
+    const std::vector<float>& sobel_map,
+    const std::vector<bool>& is_sil,
+    std::function<bool(int,int)> is_bg)
+{
+    ComplexityResult R{};
+
+    // ── Metric 1: inner edge density at a fixed low threshold ────────────────
+    // Count raw inner edge pixels (before NMS) at threshold 20 —
+    // representative of how much internal structure the image has.
+    long long raw_inn = 0, content_px = 0;
+    for (int y = 1; y < h-1; ++y) for (int x = 1; x < w-1; ++x) {
+        if (is_bg(x, y)) continue;
+        ++content_px;
+        if (!is_sil[y*w+x] && sobel_map[y*w+x] >= 20.0f) ++raw_inn;
+    }
+    long long sil_count = (long long)sil_pixels.size();
+    R.inner_ratio = (sil_count > 0)
+        ? std::min((float)raw_inn / (float)sil_count, 8.0f) / 8.0f
+        : 0.0f;
+
+    // ── Metric 2: distinct hue variety ────────────────────────────────────────
+    // Quantize hue to 32 bins; only count pixels that are actually colorful
+    // (saturation > 12% in HSV — eliminates grey armor, black outlines, white)
+    std::vector<bool> hue_used(32, false);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        if (is_bg(x, y)) continue;
+        int i = (y*w+x)*4;
+        float r = raw[i]/255.0f, g = raw[i+1]/255.0f, b = raw[i+2]/255.0f;
+        float mx = std::max({r,g,b}), mn = std::min({r,g,b});
+        float sat = (mx > 1e-5f) ? (mx-mn)/mx : 0.0f;
+        if (sat < 0.12f) continue;  // skip grey/white/black pixels
+        // Hue angle 0–360 → bin 0–31
+        float hue = 0.0f;
+        if (mx == r)      hue = 60.0f * fmodf((g-b)/(mx-mn+1e-7f), 6.0f);
+        else if (mx == g) hue = 60.0f * ((b-r)/(mx-mn+1e-7f) + 2.0f);
+        else              hue = 60.0f * ((r-g)/(mx-mn+1e-7f) + 4.0f);
+        if (hue < 0.0f) hue += 360.0f;
+        int bin = (int)(hue / 360.0f * 32.0f) % 32;
+        hue_used[bin] = true;
+    }
+    R.hue_buckets = 0;
+    for (bool b : hue_used) if (b) ++R.hue_buckets;
+    float color_score = std::min(R.hue_buckets, 18) / 18.0f;
+
+    // ── Metric 3: silhouette roughness ────────────────────────────────────────
+    // sil_count / sqrt(content_px): smooth blobs score low, spiky/leafy score high
+    float rough_raw = (content_px > 0)
+        ? (float)sil_count / sqrtf((float)content_px)
+        : 0.0f;
+    R.roughness = std::min(rough_raw / 2.2f, 1.0f);
+
+    // ── Composite score ───────────────────────────────────────────────────────
+    R.score = std::clamp(
+        0.40f * R.inner_ratio +
+        0.35f * color_score   +
+        0.25f * R.roughness,
+        0.0f, 1.0f);
+
+    // ── Derive parameters ─────────────────────────────────────────────────────
+    float c = R.score;
+    // outer_pct: simple=92%, complex=55%
+    R.outer_pct = (int)roundf(92.0f - c * (92.0f - 55.0f));
+    // Sobel threshold: simple=70 (strict, few inner edges), complex=22 (sensitive)
+    R.thr       = (int)roundf(70.0f - c * (70.0f - 22.0f));
+    // Min chain length: simple images keep shorter chains (preserve fine detail),
+    // complex images drop short chains aggressively (eliminate texture noise)
+    R.min_chain = 8.0f + c * 20.0f;   // 8px → 28px
+
+    return R;
+}
+
+
     float total = 0.0f;
     for (const auto& ch : chains) {
         for (int k = 1; k < (int)ch.size(); ++k) {
@@ -777,12 +882,8 @@ static void auto_place_drones_for(App& app, int img_idx) {
         return dr*dr+dg*dg+db*db < BG_TOL2;
     };
 
-    // ── Pixel classification ──────────────────────────────────────────────────
-    // Silhouette: touches background via 8-connectivity
-    // Inner edges: Sobel > threshold, non-max suppressed in gradient direction
-    const float INNER_SOBEL = (float)std::clamp(app.inner_threshold, 10, 200);
-
-    std::vector<int>   sil_pixels, inn_pixels;
+    // ── Silhouette + Sobel pass ───────────────────────────────────────────────
+    std::vector<int>   sil_pixels;
     std::vector<float> sobel_map(w*h, 0.0f);
     std::vector<bool>  is_sil(w*h, false);
 
@@ -796,13 +897,44 @@ static void auto_place_drones_for(App& app, int img_idx) {
         else            { sobel_map[y*w+x] = sobel_mag(raw,w,h,x,y); }
     }
 
-    // Non-maxima suppression: suppress in the dominant gradient direction
-    // (horizontal or vertical depending on which gradient component is larger),
-    // which produces thinner, cleaner inner-edge contours.
+    // ── Smart mode: analyze image and derive all parameters ───────────────────
+    int   use_outer_pct    = app.outer_pct;
+    float use_inner_thresh = (float)app.inner_threshold;
+    float use_min_chain    = 10.0f;
+
+    if (app.smart_mode) {
+        // Wrap is_bg as std::function for the analyzer
+        std::function<bool(int,int)> is_bg_fn = [&](int x, int y){ return is_bg(x,y); };
+        ComplexityResult cr = analyze_image_complexity(
+            raw, w, h, sil_pixels, sobel_map, is_sil, is_bg_fn);
+
+        use_outer_pct    = cr.outer_pct;
+        use_inner_thresh = (float)cr.thr;
+        use_min_chain    = cr.min_chain;
+
+        // Store for UI display (only when analyzing current image)
+        if (img_idx == app.cur) {
+            app.last_complexity  = cr.score;
+            app.last_auto_outer  = cr.outer_pct;
+            app.last_auto_thr    = cr.thr;
+            app.last_auto_chain  = cr.min_chain;
+            app.last_hue_buckets = cr.hue_buckets;
+            app.last_inner_ratio = cr.inner_ratio;
+            app.last_roughness   = cr.roughness;
+        }
+
+        SDL_Log("Smart [%s]: complexity=%.2f  outer=%d%%  thr=%d  chain=%.0fpx"
+                "  hue=%d  inner_ratio=%.2f  rough=%.2f",
+                img.path.filename().string().c_str(),
+                cr.score, cr.outer_pct, cr.thr, cr.min_chain,
+                cr.hue_buckets, cr.inner_ratio * 8.0f, cr.roughness * 2.2f);
+    }
+
+    // ── Inner edge pixels (NMS at derived threshold) ──────────────────────────
+    std::vector<int> inn_pixels;
     for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
         float mag = sobel_map[y*w+x];
-        if (mag < INNER_SOBEL || is_bg(x,y) || is_sil[y*w+x]) continue;
-        // Simple 3×3 strict local maximum check
+        if (mag < use_inner_thresh || is_bg(x,y) || is_sil[y*w+x]) continue;
         bool lm = true;
         for (int dy=-1;dy<=1&&lm;++dy) for (int dx=-1;dx<=1&&lm;++dx)
             if ((dx||dy) && sobel_map[(y+dy)*w+(x+dx)] > mag) lm=false;
@@ -814,44 +946,32 @@ static void auto_place_drones_for(App& app, int img_idx) {
     }
 
     // ── Build ordered contours ────────────────────────────────────────────────
-    // min_chain_px: drops tiny isolated fragments (noise from textures/shadows).
-    // For complex images, raising this significantly reduces clutter.
-    const float MIN_CHAIN = 10.0f;  // pixels — fragments shorter than this are dropped
-
     auto sil_chains = chain_pixels(sil_pixels, w, 2.5f);
     auto inn_chains = chain_pixels(inn_pixels, w, 2.5f);
-
     float sil_len = contour_total_length(sil_chains, w);
     float inn_len = contour_total_length(inn_chains, w);
 
-    // ── Determine N for each tier ─────────────────────────────────────────────
+    // ── Determine N per tier ──────────────────────────────────────────────────
     int n_sil = 0, n_inn = 0;
-
     if (app.spacing_mode) {
-        // Spacing mode: N is computed from contour length / desired spacing
         float sp = (float)std::max(1, app.drone_spacing_px);
-        n_sil = (sil_len > 0.0f) ? std::max(1, (int)roundf(sil_len / sp)) : 0;
-        n_inn = (inn_len > 0.0f) ? std::max(0, (int)roundf(inn_len / sp)) : 0;
-        // Cap so we don't produce absurd counts on high-res images
-        int cap = 9999;
-        n_sil = std::min(n_sil, cap);
-        n_inn = std::min(n_inn, cap);
+        n_sil = (sil_len > 0.0f) ? std::min(9999, std::max(1, (int)roundf(sil_len/sp))) : 0;
+        n_inn = (inn_len > 0.0f) ? std::min(9999, std::max(0, (int)roundf(inn_len/sp))) : 0;
     } else {
-        // N mode: fixed total, split by outer_pct
-        int N = std::max(2, app.dist_perimeter_n);
-        int op = std::clamp(app.outer_pct, 10, 95);
-        n_sil = std::max(1, N * op / 100);
-        n_inn = N - n_sil;
+        int N  = std::max(2, app.dist_perimeter_n);
+        int op = std::clamp(use_outer_pct, 10, 95);
+        n_sil  = std::max(1, N * op / 100);
+        n_inn  = N - n_sil;
         if (inn_pixels.empty()) { n_sil = N; n_inn = 0; }
         if (sil_pixels.empty()) { n_inn = N; n_sil = 0; }
     }
 
-    // ── Arc-length distribute and place ──────────────────────────────────────
+    // ── Arc-length place ──────────────────────────────────────────────────────
     auto place_from_chains = [&](
         const std::vector<std::vector<int>>& chains, int budget)
     {
         if (chains.empty() || budget <= 0) return;
-        auto chosen = arc_distribute(chains, budget, w, MIN_CHAIN);
+        auto chosen = arc_distribute(chains, budget, w, use_min_chain);
         std::vector<bool> used(w*h, false);
         for (int pidx : chosen) {
             if (pidx<0||pidx>=w*h||used[pidx]) continue;
@@ -866,9 +986,8 @@ static void auto_place_drones_for(App& app, int img_idx) {
     place_from_chains(inn_chains, n_inn);
 
     app.selected_pt = -1;
-    SDL_Log("Auto place [%s]: outer=%d inner=%d  sil_len=%.0fpx inn_len=%.0fpx",
-            img.path.filename().string().c_str(),
-            n_sil, n_inn, sil_len, inn_len);
+    SDL_Log("Auto place [%s]: outer=%d inner=%d  sil=%.0fpx inn=%.0fpx",
+            img.path.filename().string().c_str(), n_sil, n_inn, sil_len, inn_len);
 }
 
 static void auto_place_drones(App& app) { auto_place_drones_for(app, app.cur); }
@@ -991,7 +1110,10 @@ static void draw_panel_images(App& app) {
         }
         std::string btn = name + (img.pts.empty() ? "" : " ●") + "##img";
         if (ImGui::Button(btn.c_str(), ImVec2(-28, 22))) {
-            if (app.cur != i) { app.cur = i; app.selected_pt = -1; app.pending_fit = true; }
+            if (app.cur != i) {
+                app.cur = i; app.selected_pt = -1; app.pending_fit = true;
+                app.last_complexity = -1.0f;
+            }
         }
         ImGui::PopStyleColor(2);
         if (ImGui::IsItemHovered())
@@ -1175,7 +1297,92 @@ static void draw_panel_annotations(App& app) {
 
     bool no_image = (app.cur < 0 || app.images.empty());
 
-    // ── Mode toggle ───────────────────────────────────────────────────────────
+    // ── Smart Mode toggle ─────────────────────────────────────────────────────
+    {
+        bool was = app.smart_mode;
+        ImGui::PushStyleColor(ImGuiCol_FrameBg,
+            app.smart_mode ? IM_COL32(40,90,140,200) : IM_COL32(55,55,65,200));
+        ImGui::Checkbox("Smart Mode", &app.smart_mode);
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(
+                "Automatically analyzes each image and derives\n"
+                "optimal parameters for the drone show.\n\n"
+                "Measures:\n"
+                "  • Inner structure density (armor, fins, eyes)\n"
+                "  • Color region variety (hue count)\n"
+                "  • Silhouette roughness (spikes, leaves)\n\n"
+                "Simple image  → high outer %%, strict edges\n"
+                "Complex image → balanced outer/inner,\n"
+                "                sensitive edge detection,\n"
+                "                aggressive noise filtering\n\n"
+                "Disable to set parameters manually.");
+        if (was && !app.smart_mode) {
+            // Seed manual sliders with last auto values so user sees what they got
+            if (app.last_complexity >= 0.0f) {
+                app.outer_pct       = app.last_auto_outer;
+                app.inner_threshold = app.last_auto_thr;
+            }
+        }
+    }
+    ImGui::Spacing();
+
+    // ── Complexity readout (Smart Mode only) ──────────────────────────────────
+    if (app.smart_mode && app.last_complexity >= 0.0f) {
+        float c = app.last_complexity;
+        // Colour progress bar: green=simple, yellow=medium, red=complex
+        ImVec4 bar_col;
+        if      (c < 0.35f) bar_col = ImVec4(0.2f, 0.75f, 0.2f, 1.0f);
+        else if (c < 0.65f) bar_col = ImVec4(0.85f, 0.70f, 0.1f, 1.0f);
+        else                bar_col = ImVec4(0.85f, 0.2f,  0.2f, 1.0f);
+
+        const char* label = (c < 0.35f) ? "Simple"
+                          : (c < 0.65f) ? "Moderate"
+                          : "Complex";
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, bar_col);
+        char prog_lbl[32];
+        snprintf(prog_lbl, sizeof(prog_lbl), "%s  %.0f%%", label, c * 100.0f);
+        ImGui::ProgressBar(c, ImVec2(-1, 14), prog_lbl);
+        ImGui::PopStyleColor();
+
+        // Breakdown
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(170,170,190,255));
+        ImGui::Text("  Hues %-2d  Inner %.2f  Rough %.2f",
+                    app.last_hue_buckets,
+                    app.last_inner_ratio * 8.0f,
+                    app.last_roughness   * 2.2f);
+        ImGui::PopStyleColor();
+
+        // Derived params (read-only display)
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(140,210,140,255));
+        ImGui::Text("  → Outer %d%%  Edge thr %d  Min chain %.0fpx",
+                    app.last_auto_outer, app.last_auto_thr, app.last_auto_chain);
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+    } else if (app.smart_mode && app.last_complexity < 0.0f && !no_image) {
+        ImGui::TextDisabled("  Run Auto Place to analyze image.");
+        ImGui::Spacing();
+    }
+
+    // ── Manual controls (shown greyed-out in Smart Mode) ─────────────────────
+    if (app.smart_mode) ImGui::BeginDisabled();
+
+    // Outer boundary %
+    ImGui::Text("Outer boundary %%");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderInt("##op", &app.outer_pct, 10, 95);
+    app.outer_pct = std::clamp(app.outer_pct, 10, 95);
+
+    // Inner edge sensitivity
+    ImGui::Text("Inner edge sensitivity (threshold)");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderInt("##thr", &app.inner_threshold, 15, 120);
+    app.inner_threshold = std::clamp(app.inner_threshold, 10, 200);
+
+    if (app.smart_mode) ImGui::EndDisabled();
+    ImGui::Spacing();
+
+    // ── Mode toggle: Count vs Spacing ─────────────────────────────────────────
     {
         float hw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
         if (!app.spacing_mode) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(55,90,55,255));
@@ -1193,7 +1400,6 @@ static void draw_panel_annotations(App& app) {
     ImGui::Spacing();
 
     if (!app.spacing_mode) {
-        // ── Count mode ────────────────────────────────────────────────────────
         ImGui::Text("Total drones (N)");
         float sw = ImGui::GetContentRegionAvail().x - 62.0f;
         ImGui::SetNextItemWidth(sw > 40 ? sw : 40);
@@ -1202,80 +1408,53 @@ static void draw_panel_annotations(App& app) {
         ImGui::SetNextItemWidth(-1);
         ImGui::InputInt("##Nv", &app.dist_perimeter_n, 0, 0);
         app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 9999);
-        // Live count split preview
-        {
-            int n_s = app.dist_perimeter_n * app.outer_pct / 100;
-            int n_i = app.dist_perimeter_n - n_s;
-            ImGui::TextDisabled("  %d outer  +  %d inner  =  %d", n_s, n_i, app.dist_perimeter_n);
-        }
+        // Show effective split using smart or manual outer_pct
+        int eff_outer = app.smart_mode
+            ? (app.last_complexity >= 0.0f ? app.last_auto_outer : app.outer_pct)
+            : app.outer_pct;
+        int n_s = app.dist_perimeter_n * eff_outer / 100;
+        int n_i = app.dist_perimeter_n - n_s;
+        ImGui::TextDisabled("  %d outer  +  %d inner  =  %d", n_s, n_i, app.dist_perimeter_n);
     } else {
-        // ── Spacing mode ──────────────────────────────────────────────────────
         ImGui::Text("Drone spacing (image pixels)");
         ImGui::SetNextItemWidth(-1);
         ImGui::SliderInt("##dsp", &app.drone_spacing_px, 2, 100);
         app.drone_spacing_px = std::clamp(app.drone_spacing_px, 1, 9999);
         ImGui::TextDisabled("  N = outline length / spacing");
-        ImGui::TextDisabled("  Outer and inner spaced independently.");
     }
-
-    ImGui::Spacing();
-
-    // ── Outer boundary % ─────────────────────────────────────────────────────
-    ImGui::Text("Outer boundary %%");
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(
-            "How much of the budget goes to the outer silhouette.\n"
-            "Higher = more drones define the character shape.\n"
-            "Lower = more drones go to internal color edges\n"
-            "  (eyes, body separations, fin boundaries).\n\n"
-            "Simple images: 85-95%% (mostly shape definition)\n"
-            "Complex images: 60-75%% (balance shape + features)");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderInt("##op", &app.outer_pct, 10, 95);
-    app.outer_pct = std::clamp(app.outer_pct, 10, 95);
-    ImGui::Spacing();
-
-    // ── Inner edge sensitivity ────────────────────────────────────────────────
-    ImGui::Text("Inner edge sensitivity");
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(
-            "Sobel gradient threshold for inner edge detection.\n"
-            "Lower = more edges captured (eyes, fins, armor).\n"
-            "Higher = only strong color changes (belly vs body).\n\n"
-            "Simple images: 50-80 (few meaningful inner edges)\n"
-            "Complex images: 30-50 (capture key features)");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderInt("##thr", &app.inner_threshold, 15, 120);
-    app.inner_threshold = std::clamp(app.inner_threshold, 10, 200);
     ImGui::Spacing();
 
     // ── Live preview ──────────────────────────────────────────────────────────
     ImGui::Checkbox("Live preview", &app.live_preview);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Re-runs auto-place on current image whenever\n"
-                          "any setting changes. Clears existing points first.");
+        ImGui::SetTooltip("Re-runs auto-place whenever any setting changes.\n"
+                          "Clears existing points first.");
     ImGui::Spacing();
 
-    // Detect setting changes and trigger live recompute
+    // Detect changes and trigger live recompute
     if (app.live_preview && !no_image) {
-        bool dirty = (app.dist_perimeter_n != app.last_preview_n)
-                  || (app.outer_pct        != app.last_preview_sil)
-                  || (app.drone_spacing_px != app.last_preview_sp)
-                  || (app.inner_threshold  != app.last_preview_thr);
+        bool dirty = (app.dist_perimeter_n  != app.last_preview_n)
+                  || (app.outer_pct         != app.last_preview_sil)
+                  || (app.drone_spacing_px  != app.last_preview_sp)
+                  || (app.inner_threshold   != app.last_preview_thr)
+                  || (app.smart_mode        != app.last_preview_smart);
         if (dirty) {
             app.images[app.cur].pts.clear();
             app.selected_pt = -1;
+            app.last_complexity = -1.0f;
             auto_place_drones(app);
-            app.last_preview_n   = app.dist_perimeter_n;
-            app.last_preview_sil = app.outer_pct;
-            app.last_preview_sp  = app.drone_spacing_px;
-            app.last_preview_thr = app.inner_threshold;
+            app.last_preview_n     = app.dist_perimeter_n;
+            app.last_preview_sil   = app.outer_pct;
+            app.last_preview_sp    = app.drone_spacing_px;
+            app.last_preview_thr   = app.inner_threshold;
+            app.last_preview_smart = app.smart_mode;
         }
     } else {
-        app.last_preview_n   = app.dist_perimeter_n;
-        app.last_preview_sil = app.outer_pct;
-        app.last_preview_sp  = app.drone_spacing_px;
-        app.last_preview_thr = app.inner_threshold;
+        app.last_preview_n     = app.dist_perimeter_n;
+        app.last_preview_sil   = app.outer_pct;
+        app.last_preview_sp    = app.drone_spacing_px;
+        app.last_preview_thr   = app.inner_threshold;
+        app.last_preview_smart = app.smart_mode;
     }
 
     // ── Buttons ───────────────────────────────────────────────────────────────
@@ -1287,11 +1466,13 @@ static void draw_panel_annotations(App& app) {
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(70, 55, 140, 255));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(95, 75, 185, 255));
         if (ImGui::Button("Auto Place (this image)", ImVec2(-1, 0))) {
+            app.last_complexity = -1.0f;
             auto_place_drones(app);
-            app.last_preview_n   = app.dist_perimeter_n;
-            app.last_preview_sil = app.outer_pct;
-            app.last_preview_sp  = app.drone_spacing_px;
-            app.last_preview_thr = app.inner_threshold;
+            app.last_preview_n     = app.dist_perimeter_n;
+            app.last_preview_sil   = app.outer_pct;
+            app.last_preview_sp    = app.drone_spacing_px;
+            app.last_preview_thr   = app.inner_threshold;
+            app.last_preview_smart = app.smart_mode;
         }
         ImGui::PopStyleColor(2);
         if (no_image) ImGui::EndDisabled();
@@ -1304,7 +1485,8 @@ static void draw_panel_annotations(App& app) {
             if (ImGui::Button(lbl, ImVec2(-1, 0)))
                 auto_place_drones_batch(app);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Runs Auto Place on all checked images.");
+                ImGui::SetTooltip("Runs Smart Auto Place on all checked images.\n"
+                                  "Each image analyzed independently.");
             ImGui::PopStyleColor(2);
         }
     }
@@ -1686,10 +1868,12 @@ static void draw_canvas(App& app) {
 
         if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && app.cur > 0) {
             app.cur--; app.selected_pt = -1; app.pending_fit = true;
+            app.last_complexity = -1.0f;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) &&
             app.cur < (int)app.images.size() - 1) {
             app.cur++; app.selected_pt = -1; app.pending_fit = true;
+            app.last_complexity = -1.0f;
         }
 
         for (int k = 0; k < std::min((int)app.classes.size(), 8); ++k)
