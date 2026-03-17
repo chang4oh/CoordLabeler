@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -618,7 +619,8 @@ static std::vector<std::vector<int>> chain_pixels(
         buckets[gr*gcols+gc].push_back(p);
     }
 
-    std::vector<bool> visited(w * h, false); // full image size — safe for any pixel index
+    int max_pidx = pixels.empty() ? 0 : *std::max_element(pixels.begin(), pixels.end());
+    std::vector<bool> visited(max_pidx + 1, false);
     // Sort start candidates top-left first
     std::vector<int> sorted_pix = pixels;
     std::sort(sorted_pix.begin(), sorted_pix.end());
@@ -839,6 +841,8 @@ static ComplexityResult analyze_image_complexity(
 }
 
 
+// Compute contour total arc length from a set of chains
+static float contour_total_length(const std::vector<std::vector<int>>& chains, int w) {
     float total = 0.0f;
     for (const auto& ch : chains) {
         for (int k = 1; k < (int)ch.size(); ++k) {
