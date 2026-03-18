@@ -72,7 +72,9 @@ if(MSVC)
     target_compile_options(CoordLabeler PRIVATE /W3 /wd4996)
     target_compile_definitions(CoordLabeler PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
-    target_compile_options(CoordLabeler PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(CoordLabeler PRIVATE
+        -Wall -Wextra -Wno-unused-parameter
+        -Wno-missing-field-initializers)   # suppresses stb_image_write.h warnings
 endif()
 
 # Default to Release if not specified
