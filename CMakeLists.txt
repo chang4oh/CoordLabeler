@@ -68,6 +68,11 @@ if(WIN32)
     target_link_libraries(CoordLabeler PRIVATE dwmapi)
 endif()
 
+if(UNIX AND NOT APPLE)
+    # dlopen/dlsym for the X11 error handler (WSL2 robustness)
+    target_link_libraries(CoordLabeler PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 if(MSVC)
     target_compile_options(CoordLabeler PRIVATE /W3 /wd4996)
     target_compile_definitions(CoordLabeler PRIVATE _CRT_SECURE_NO_WARNINGS)
