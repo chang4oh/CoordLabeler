@@ -865,6 +865,10 @@ static void auto_place_drones_for(App& app, int img_idx) {
     auto& img = app.images[img_idx];
     if (img.pixels.empty()) return;
 
+    // Clear existing points before placing new ones
+    img.pts.clear();
+    app.selected_pt = -1;
+
     if (app.smart_mode) run_smart_analysis(app, img_idx);
 
     // Resolve effective parameters
@@ -876,19 +880,27 @@ static void auto_place_drones_for(App& app, int img_idx) {
     float bg_b    = app.bg_touch_boost;
     float gw_sc   = app.grad_weight_scale;
     float p_dens  = app.smart_mode ? app.smart_poisson       : app.poisson_density;
-    bool  do_fill = app.smart_mode ? app.smart_infill        : app.auto_infill;
-    int   fill_p  = app.smart_mode ? app.smart_fill_pct      : app.fill_pct;
-    // N is always controlled by dist_perimeter_n; smart_N is shown in UI as a suggestion
+    // Smart mode always disables fill drones
+    bool  do_fill = app.smart_mode ? false                   : app.auto_infill;
+    int   fill_p  = app.smart_mode ? 0                       : app.fill_pct;
     int   N       = app.dist_perimeter_n;
 
     const int      w   = img.w;
     const int      h   = img.h;
     const uint8_t* raw = img.pixels.data();
 
+    // Border margin: exclude pixels within this many pixels of the image edge
+    int border_margin = std::max(2, (int)(std::min(w, h) * 0.02f));
+
     auto is_bg_px = [&](int x, int y) -> bool {
         if (x<0||y<0||x>=w||y>=h) return true;
         int i=(y*w+x)*4;
         return raw[i+3]<10||(raw[i]>bg_wt&&raw[i+1]>bg_wt&&raw[i+2]>bg_wt);
+    };
+
+    auto is_border_px = [&](int x, int y) -> bool {
+        return x < border_margin || y < border_margin
+            || x >= w - border_margin || y >= h - border_margin;
     };
 
     // Spacing mode: derive N from perimeter length / desired spacing
@@ -913,6 +925,7 @@ static void auto_place_drones_for(App& app, int img_idx) {
     for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
         int i=(y*w+x)*4;
         if (is_bg_px(x,y)) continue;
+        if (is_border_px(x,y)) continue;  // skip pixels near image edges
         uint8_t r=raw[i],g=raw[i+1],b=raw[i+2];
         float max_grad=0.0f; bool touches_bg=false;
         for (int d=0;d<4;++d) {
@@ -1442,11 +1455,16 @@ static void draw_export_pt(std::vector<uint8_t>& canvas, int W, int H,
     for (int dy=-brad;dy<=brad;++dy) for (int dx=-brad;dx<=brad;++dx) {
         int nx=cx+dx, ny=cy+dy;
         if (nx<0||ny<0||nx>=W||ny>=H) continue;
-        float d2 = circle ? (float)(dx*dx+dy*dy) : (float)(std::max(std::abs(dx),std::abs(dy))*std::max(std::abs(dx),std::abs(dy)));
+        float d2;
+        if (circle) {
+            d2 = (float)(dx*dx + dy*dy);
+        } else {
+            float m = (float)std::max(std::abs(dx), std::abs(dy));
+            d2 = m * m;
+        }
         if (d2 > br2) continue;
         int idx=(ny*W+nx)*4;
         if (border > 0.f && d2 > r2) {
-            // Border ring — white
             blend_pixel(canvas.data()+idx, 255,255,255, opacity*0.7f);
         } else if (d2 <= r2) {
             blend_pixel(canvas.data()+idx, r,g,b, opacity);
@@ -1768,16 +1786,6 @@ static void draw_panel_animation(App& app) {
     }
     ImGui::PopStyleColor(2);
 
-    // CSV
-    ImGui::Spacing();
-    if (annot_f > 0) {
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(28,45,80,255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(42,65,115,255));
-        if (ImGui::Button("↓ EXPORT CSV", ImVec2(-1,0))) export_anim_csv(app);
-        ImGui::PopStyleColor(2);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("file,width,height,frame,x,y,class,r,g,b");
-    }
-
     // Status
     if (!app.pipeline_log.empty()) {
         ImGui::Separator();
@@ -1871,6 +1879,31 @@ static void draw_panel_images(App& app) {
     }
 
     ImGui::Separator();
+
+    // ── Export / Import ───────────────────────────────────────────────────────
+    if (!app.images.empty()) {
+        ImGui::Spacing();
+        {
+            float hw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(60, 80, 140, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(80, 110, 180, 255));
+            if (ImGui::Button("Export CSV", ImVec2(hw2, 0))) export_csv(app);
+            ImGui::PopStyleColor(2);
+            ImGui::SameLine();
+            bool any_dialog = app.dialog_open || app.csv_dialog_open || app.folder_dialog_open;
+            if (any_dialog) ImGui::BeginDisabled();
+            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(50, 100, 80, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 135, 105, 255));
+            if (ImGui::Button("Load CSV", ImVec2(-1, 0))) {
+                app.csv_dialog_open = true;
+                SDL_DialogFileFilter filters[] = { { "CSV files", "csv" }, { "All Files", "*" } };
+                SDL_ShowOpenFileDialog(on_csv_dialog, &app, app.window, filters, 2, nullptr, false);
+            }
+            ImGui::PopStyleColor(2);
+            if (any_dialog) ImGui::EndDisabled();
+        }
+        ImGui::Separator();
+    }
 
     if (app.images.empty()) {
         ImGui::Spacing();
@@ -2016,39 +2049,68 @@ static void draw_panel_images(App& app) {
             ImGui::OpenPopup("Delete Folder?##confirm");
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Delete folder (images moved to root)");
+            ImGui::SetTooltip("Delete folder");
         ImGui::PopStyleColor(2);
 
-        // Confirmation popup (rendered once per frame at the folder level)
+        // Confirmation popup
         if (app.folder_pending_delete == gkey) {
             if (ImGui::BeginPopupModal("Delete Folder?##confirm", nullptr,
                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
                 ImGui::Text("Delete folder \"%s\"?", gkey.c_str());
                 if (!group_imgs.empty())
-                    ImGui::TextDisabled("%d image(s) will be moved to (root).", (int)group_imgs.size());
+                    ImGui::Text("%d image(s) in this folder.", (int)group_imgs.size());
+                else
+                    ImGui::TextDisabled("Folder is empty.");
                 ImGui::Spacing();
-                float bw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-                ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(140,35,35,255));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(200,50,50,255));
-                if (ImGui::Button("Delete", ImVec2(bw2, 0))) {
-                    std::string root_key = "(root)";
-                    bool root_exists=false;
-                    for (auto& g:app.folder_order) if(g==root_key){root_exists=true;break;}
-                    if (!root_exists) app.folder_order.insert(app.folder_order.begin(),root_key);
-                    app.folder_open[root_key]=true;
-                    for (auto& imgg:app.images)
-                        if(imgg.folder_group==gkey) imgg.folder_group=root_key;
-                    app.folder_order.erase(app.folder_order.begin()+gi);
-                    app.folder_pending_delete.clear();
-                    ImGui::CloseCurrentPopup();
+
+                // Option 1: keep images, move to root
+                if (!group_imgs.empty()) {
+                    if (ImGui::Button("Remove folder (keep images)", ImVec2(-1, 0))) {
+                        std::string root_key = "(root)";
+                        bool root_exists=false;
+                        for (auto& g:app.folder_order) if(g==root_key){root_exists=true;break;}
+                        if (!root_exists) app.folder_order.insert(app.folder_order.begin(),root_key);
+                        app.folder_open[root_key]=true;
+                        for (auto& imgg:app.images)
+                            if(imgg.folder_group==gkey) imgg.folder_group=root_key;
+                        app.folder_order.erase(app.folder_order.begin()+gi);
+                        app.folder_pending_delete.clear();
+                        ImGui::CloseCurrentPopup();
+                        ImGui::EndPopup(); ImGui::PopID();
+                        any_break=true; break;
+                    }
+                    ImGui::Spacing();
+                    // Option 2: delete folder AND images
+                    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(160,30,30,255));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(220,50,50,255));
+                    if (ImGui::Button("Delete folder + images", ImVec2(-1, 0))) {
+                        for (int di=(int)app.images.size()-1;di>=0;--di)
+                            if(app.images[di].folder_group==gkey) remove_image(app,di);
+                        app.folder_order.erase(app.folder_order.begin()+gi);
+                        app.folder_pending_delete.clear();
+                        ImGui::CloseCurrentPopup();
+                        ImGui::PopStyleColor(2);
+                        ImGui::EndPopup(); ImGui::PopID();
+                        any_break=true; break;
+                    }
                     ImGui::PopStyleColor(2);
-                    ImGui::EndPopup();
-                    ImGui::PopID();
-                    any_break=true; break;
+                } else {
+                    // Empty folder — just delete
+                    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(140,35,35,255));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(200,50,50,255));
+                    if (ImGui::Button("Delete", ImVec2(-1, 0))) {
+                        app.folder_order.erase(app.folder_order.begin()+gi);
+                        app.folder_pending_delete.clear();
+                        ImGui::CloseCurrentPopup();
+                        ImGui::PopStyleColor(2);
+                        ImGui::EndPopup(); ImGui::PopID();
+                        any_break=true; break;
+                    }
+                    ImGui::PopStyleColor(2);
                 }
-                ImGui::PopStyleColor(2);
-                ImGui::SameLine();
-                if (ImGui::Button("Cancel", ImVec2(bw2, 0))) {
+
+                ImGui::Spacing();
+                if (ImGui::Button("Cancel", ImVec2(-1, 0))) {
                     app.folder_pending_delete.clear();
                     ImGui::CloseCurrentPopup();
                 }
@@ -2066,22 +2128,29 @@ static void draw_panel_images(App& app) {
             auto& img = app.images[i];
             bool is_cur = (i == app.cur);
 
+            // Use cached display name to avoid per-frame filesystem calls
+            std::string dname_str = img.display_name.empty()
+                ? img.path.filename().string()
+                : img.display_name;
+            const char* dname = dname_str.c_str();
+            // Truncate for display
+            char name_buf[24];
+            size_t dlen = strlen(dname);
+            if (dlen > 20) { memcpy(name_buf, dname, 17); memcpy(name_buf+17, "...", 4); }
+            else { memcpy(name_buf, dname, dlen+1); }
+
             bool sel=(i<(int)app.img_selected.size())&&app.img_selected[i];
-            ImGui::PushStyleColor(ImGuiCol_CheckMark, IM_COL32(80,180,80,255));
             if (ImGui::Checkbox("##s",&sel))
                 if(i<(int)app.img_selected.size()) app.img_selected[i]=sel;
-            ImGui::PopStyleColor();
             ImGui::SameLine();
-
-            std::string name=img.path.filename().string();
-            if (name.size()>20) name=name.substr(0,17)+"...";
 
             ImGui::PushStyleColor(ImGuiCol_Button,
                 is_cur?IM_COL32(45,80,140,255):IM_COL32(22,22,30,255));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
                 is_cur?IM_COL32(60,100,170,255):IM_COL32(36,36,50,255));
-            std::string btn=name+(img.pts.empty()?"":" ●")+"##img";
-            if (ImGui::Button(btn.c_str(),ImVec2(-28,20))) {
+            char btn[48];
+            snprintf(btn,sizeof(btn),"%s%s##i%d",name_buf,img.pts.empty()?"":" ●",i);
+            if (ImGui::Button(btn,ImVec2(-28,20))) {
                 if (app.cur!=i){
                     app.cur=i;app.selected_pt=-1;app.pending_fit=true;
                     app.last_complexity=-1.f;
@@ -2089,13 +2158,12 @@ static void draw_panel_images(App& app) {
             }
             ImGui::PopStyleColor(2);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s\n%dx%d  %d pts",
-                    img.path.string().c_str(),img.w,img.h,(int)img.pts.size());
+                ImGui::SetTooltip("%s\n%dx%d  %d pts", dname, img.w, img.h, (int)img.pts.size());
 
             // Drag source — drag image to reorder or move between folders
             if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
                 ImGui::SetDragDropPayload("IMAGE_REORDER", &i, sizeof(int));
-                ImGui::TextDisabled("Move: %s", name.c_str());
+                ImGui::TextDisabled("Move: %s", name_buf);
                 ImGui::EndDragDropSource();
             }
             // Drop target — reorder within folder or accept from other folder
@@ -2138,7 +2206,7 @@ static void draw_panel_images(App& app) {
 
             // Right-click: move to folder
             if (ImGui::BeginPopupContextItem("##imgctx")) {
-                ImGui::TextDisabled("Image: %s", name.c_str());
+                ImGui::TextDisabled("Image: %s", name_buf);
                 ImGui::Separator();
                 if (ImGui::BeginMenu("Move to folder")) {
                     for (auto& gname2:app.folder_order) {
@@ -2550,8 +2618,6 @@ static void draw_panel_annotations(App& app) {
                ^ (app.spacing_mode?0x1000000:0)
                ^ (app.cur*0x7FFFF);  // re-run when navigating images
         if (h2 != app.last_preview_hash) {
-            app.images[app.cur].pts.clear();
-            app.selected_pt=-1;
             app.last_complexity=-1.f;
             auto_place_drones(app);
             app.last_preview_hash = h2;
@@ -2670,71 +2736,6 @@ static void draw_panel_annotations(App& app) {
     }
 
     ImGui::EndChild();
-
-    // ── Export / Import ───────────────────────────────────────────────────────
-    ImGui::Spacing();
-    ImGui::SeparatorText("Export / Import");
-
-    // Output folder row
-    {
-        bool any_dialog = app.dialog_open || app.csv_dialog_open || app.folder_dialog_open;
-        char dir_display[64] = {};
-        if (app.export_dir[0] != '\0') {
-            // Show only the last path component for space
-            fs::path dp(app.export_dir);
-            std::string tail = dp.filename().string();
-            if (tail.empty()) tail = dp.string(); // root
-            if (tail.size() > 22) tail = "…" + tail.substr(tail.size() - 21);
-            snprintf(dir_display, sizeof(dir_display), "%s", tail.c_str());
-        } else {
-            snprintf(dir_display, sizeof(dir_display), "(exe dir)");
-        }
-
-        ImGui::Text("Dir:"); ImGui::SameLine();
-        ImGui::TextDisabled("%s", dir_display);
-        if (app.export_dir[0] != '\0' && ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", app.export_dir);
-        ImGui::SameLine();
-        if (any_dialog) ImGui::BeginDisabled();
-        if (ImGui::SmallButton("Browse…")) {
-            app.folder_dialog_open = true;
-            SDL_ShowOpenFolderDialog(on_folder_dialog, &app, app.window, nullptr, false);
-        }
-        if (app.export_dir[0] != '\0') {
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Reset")) app.export_dir[0] = '\0';
-        }
-        if (any_dialog) ImGui::EndDisabled();
-    }
-
-    // Filename stem
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputText("##stem", app.export_stem, sizeof(app.export_stem));
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Filename stem (no extension).\nFull path: <dir>/<stem>.csv");
-
-    // Export button
-    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(60, 80, 140, 255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(80, 110, 180, 255));
-    if (ImGui::Button("Export CSV", ImVec2(-1, 0))) export_csv(app);
-    ImGui::PopStyleColor(2);
-
-    // Load CSV button
-    {
-        bool any_dialog = app.dialog_open || app.csv_dialog_open || app.folder_dialog_open;
-        if (any_dialog) ImGui::BeginDisabled();
-        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(50, 100, 80, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 135, 105, 255));
-        if (ImGui::Button("Load CSV onto Images", ImVec2(-1, 0))) {
-            app.csv_dialog_open = true;
-            SDL_DialogFileFilter filters[] = { { "CSV files", "csv" }, { "All Files", "*" } };
-            SDL_ShowOpenFileDialog(on_csv_dialog, &app, app.window, filters, 2, nullptr, false);
-        }
-        ImGui::PopStyleColor(2);
-        if (any_dialog) ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Open any CSV file and match its rows to\ncurrently-loaded images by filename.");
-    }
 
     ImGui::End();
 }
