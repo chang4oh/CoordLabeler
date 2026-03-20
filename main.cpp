@@ -168,10 +168,19 @@ struct App {
     int   export_cur_frame  = 0;     // independent frame cursor for export panel
     // ffmpeg path (user-configurable)
     char ffmpeg_path[512] = {};      // empty = auto-detect
+    std::string ffmpeg_resolved;     // cached result of find_ffmpeg()
 
     // Live preview (default ON)
     bool  live_preview     = true;
     int   last_preview_hash = 0;
+
+    // Preview texture (persists across frames — destroyed after RenderPresent)
+    SDL_Texture* preview_tex   = nullptr;
+    int          preview_tex_w = 0;
+    int          preview_tex_h = 0;
+
+    // Folder delete confirmation
+    std::string  folder_pending_delete;
 
 
 
@@ -223,6 +232,42 @@ struct App {
     // (anim_dialog_open removed — animation loaded via Images panel)
     std::string              pipeline_log;   // last log lines
 };
+
+// ── Auto-detect ffmpeg ────────────────────────────────────────────────────────
+static std::string find_ffmpeg(App& app) {
+    if (!app.ffmpeg_resolved.empty()) return app.ffmpeg_resolved;
+    if (app.ffmpeg_path[0]) {
+        app.ffmpeg_resolved = app.ffmpeg_path;
+        return app.ffmpeg_resolved;
+    }
+#ifdef __linux__
+    FILE* fp = popen("which ffmpeg 2>/dev/null", "r");
+    if (fp) {
+        char buf[512] = {};
+        if (fgets(buf, sizeof(buf), fp)) {
+            std::string s(buf);
+            while (!s.empty() && (s.back()=='\n'||s.back()=='\r')) s.pop_back();
+            if (!s.empty()) { pclose(fp); app.ffmpeg_resolved = s; return s; }
+        }
+        pclose(fp);
+    }
+#endif
+    const char* candidates[] = {
+        "ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg",
+        "ffmpeg.exe", "/mnt/c/ffmpeg/bin/ffmpeg.exe", nullptr
+    };
+    for (int i = 0; candidates[i]; ++i) {
+        std::string test = std::string(candidates[i]) + " -version > /dev/null 2>&1";
+#ifdef _WIN32
+        test = std::string(candidates[i]) + " -version > NUL 2>&1";
+#endif
+        if (system(test.c_str()) == 0) {
+            app.ffmpeg_resolved = candidates[i];
+            return app.ffmpeg_resolved;
+        }
+    }
+    return "";
+}
 
 // ── Pixel sampling ────────────────────────────────────────────────────────────
 
@@ -1025,7 +1070,8 @@ static std::string make_tmp_dir(const std::string& base) {
 
 // Add a single decoded frame as an ImageEntry
 static int add_anim_frame(App& app, const std::vector<uint8_t>& pixels,
-                           int wf, int hf, int frame_idx, const std::string& label)
+                           int wf, int hf, int frame_idx, const std::string& label,
+                           const std::string& folder_group = "")
 {
     ImageEntry entry;
     entry.path         = fs::path(label);
@@ -1033,9 +1079,13 @@ static int add_anim_frame(App& app, const std::vector<uint8_t>& pixels,
     entry.w            = wf; entry.h = hf;
     entry.pixels       = pixels;
     entry.anim_frame_idx = frame_idx;
-    // Group all frames of this animation together
-    entry.folder_group = fs::path(label).parent_path().filename().string();
-    if (entry.folder_group.empty()) entry.folder_group = label;
+    // Use provided folder group, or derive from label
+    if (!folder_group.empty())
+        entry.folder_group = folder_group;
+    else {
+        entry.folder_group = fs::path(label).parent_path().filename().string();
+        if (entry.folder_group.empty()) entry.folder_group = label;
+    }
     SDL_Surface* surf = SDL_CreateSurfaceFrom(wf, hf, SDL_PIXELFORMAT_RGBA32,
         const_cast<uint8_t*>(pixels.data()), wf*4);
     entry.tex = surf ? SDL_CreateTextureFromSurface(app.renderer, surf) : nullptr;
@@ -1047,9 +1097,14 @@ static int add_anim_frame(App& app, const std::vector<uint8_t>& pixels,
 }
 
 // Forward declarations — load_gif_animation calls load_sequence_animation
-static bool load_sequence_animation(App& app, const std::string& folder);
+static bool load_sequence_animation(App& app, const std::string& folder,
+                                     const std::string& folder_group = "");
 
 static bool load_gif_animation(App& app, const std::string& path) {
+    // Derive folder group from source filename (without extension)
+    std::string src_name = fs::path(path).stem().string();
+    if (src_name.empty()) src_name = "animation";
+
     // Strategy: try ffmpeg first (handles all animated GIFs correctly including
     // palette, disposal methods, delta frames). Fall back to stb for single frames.
     std::string tmp_root = make_tmp_dir(app.base_path);
@@ -1062,12 +1117,36 @@ static bool load_gif_animation(App& app, const std::string& path) {
     for (char& c:pat) if(c=='\\') c='/';
 
     // Try ffmpeg
-    std::string cmd = "ffmpeg -y -i \""+np+"\" \""+pat+"\" 2>&1";
-    int ret = system(cmd.c_str());
-    if (ret == 0) {
-        // Check if any frames were written
-        bool ok = load_sequence_animation(app, tmp);
-        if (ok) { app.anim.source_path=path; return true; }
+    std::string ffbin = find_ffmpeg(app);
+    if (!ffbin.empty()) {
+        std::string cmd = "\""+ffbin+"\" -y -i \""+np+"\" \""+pat+"\" 2>&1";
+        int ret = system(cmd.c_str());
+        if (ret == 0) {
+            // Load frames from extracted PNGs with proper folder group
+            std::vector<fs::path> files;
+            std::error_code ec;
+            for (auto& e : fs::directory_iterator(tmp, ec))
+                if (e.is_regular_file(ec) && is_image_ext(e.path()))
+                    files.push_back(e.path());
+            if (!files.empty()) {
+                std::sort(files.begin(), files.end());
+                app.anim.source_path = path;
+                app.anim.fps = 12.f;
+                for (int fi=0; fi<(int)files.size(); ++fi) {
+                    int fw=0,fh2=0,fc=0;
+                    uint8_t* raw2=stbi_load(files[fi].string().c_str(),&fw,&fh2,&fc,4);
+                    if (!raw2) continue;
+                    std::vector<uint8_t> px(raw2,raw2+fw*fh2*4);
+                    stbi_image_free(raw2);
+                    char lbl[128];
+                    snprintf(lbl,sizeof(lbl),"%s/frame_%04d",src_name.c_str(),fi);
+                    int idx=add_anim_frame(app,px,fw,fh2,fi,lbl,src_name);
+                    app.anim.frame_img_idx.push_back(idx);
+                    app.anim.frame_status.push_back(0);
+                }
+                return !app.anim.frame_img_idx.empty();
+            }
+        }
     }
 
     // Fallback: stbi animated GIF decode
@@ -1084,15 +1163,14 @@ static bool load_gif_animation(App& app, const std::string& path) {
         if (!raw) return false;
         z=1;
     }
-    // stbi_load_gif_from_memory sets *y = per-frame height, *z = frame count.
-    // The returned buffer is w * h * z * 4 bytes (frames laid out sequentially).
     int fh = h;
     app.anim.source_path=path;
     float total_ms=0.0f;
     for (int fi=0;fi<z;++fi) {
         std::vector<uint8_t> fp(raw+fi*w*fh*4, raw+(fi+1)*w*fh*4);
-        std::string lbl="gif_frame_"+std::to_string(fi);
-        int idx=add_anim_frame(app,fp,w,fh,fi,lbl);
+        char lbl[128];
+        snprintf(lbl,sizeof(lbl),"%s/frame_%04d",src_name.c_str(),fi);
+        int idx=add_anim_frame(app,fp,w,fh,fi,lbl,src_name);
         app.anim.frame_img_idx.push_back(idx);
         app.anim.frame_status.push_back(0);
         if (delays) total_ms+=delays[fi];
@@ -1104,7 +1182,8 @@ static bool load_gif_animation(App& app, const std::string& path) {
     return z>0;
 }
 
-static bool load_sequence_animation(App& app, const std::string& folder) {
+static bool load_sequence_animation(App& app, const std::string& folder,
+                                     const std::string& folder_group) {
     std::vector<fs::path> files;
     std::error_code ec;
     for (auto& e : fs::directory_iterator(folder, ec))
@@ -1112,6 +1191,8 @@ static bool load_sequence_animation(App& app, const std::string& folder) {
             files.push_back(e.path());
     if (files.empty()) return false;
     std::sort(files.begin(), files.end());
+    std::string grp = folder_group.empty()
+        ? fs::path(folder).filename().string() : folder_group;
     app.anim.source_path=folder; app.anim.fps=12.f;
     for (int fi=0;fi<(int)files.size();++fi) {
         int fw=0,fh=0,fc=0;
@@ -1119,8 +1200,9 @@ static bool load_sequence_animation(App& app, const std::string& folder) {
         if (!raw) continue;
         std::vector<uint8_t> px(raw,raw+fw*fh*4);
         stbi_image_free(raw);
-        std::string lbl=files[fi].parent_path().filename().string()+"/"+files[fi].filename().string();
-        int idx=add_anim_frame(app,px,fw,fh,fi,lbl);
+        char lbl[128];
+        snprintf(lbl,sizeof(lbl),"%s/frame_%04d",grp.c_str(),fi);
+        int idx=add_anim_frame(app,px,fw,fh,fi,lbl,grp);
         app.anim.frame_img_idx.push_back(idx);
         app.anim.frame_status.push_back(0);
     }
@@ -1128,22 +1210,28 @@ static bool load_sequence_animation(App& app, const std::string& folder) {
 }
 
 static bool load_video_animation(App& app, const std::string& path) {
+    std::string src_name = fs::path(path).stem().string();
+    if (src_name.empty()) src_name = "video";
     std::string tmp=make_tmp_dir(app.base_path);
     app.anim.tmp_dir=tmp;
-    // Normalize path for shell
     std::string np=path;
     for (char& c:np) if(c=='\\') c='/';
     std::string pat=(fs::path(tmp)/"frame_%05d.png").string();
     for (char& c:pat) if(c=='\\') c='/';
-    std::string cmd="ffmpeg -y -i \""+np+"\" -vf fps="+
+    std::string ffbin = find_ffmpeg(app);
+    if (ffbin.empty()) {
+        SDL_Log("ffmpeg not found — cannot load video");
+        return false;
+    }
+    std::string cmd="\""+ffbin+"\" -y -i \""+np+"\" -vf fps="+
                     std::to_string((int)app.anim.fps)+" \""+pat+"\" 2>&1";
     SDL_Log("Running: %s", cmd.c_str());
     int ret=system(cmd.c_str());
     if (ret!=0) {
-        SDL_Log("ffmpeg failed (code %d). Is ffmpeg in PATH?", ret);
+        SDL_Log("ffmpeg failed (code %d)", ret);
         return false;
     }
-    bool ok=load_sequence_animation(app,tmp);
+    bool ok=load_sequence_animation(app,tmp,src_name);
     if (ok) app.anim.source_path=path;
     return ok;
 }
@@ -1226,10 +1314,8 @@ static void draw_panel_export_preview(App& app) {
     // Build the preview pixels according to export mode
     std::vector<uint8_t> canvas;
     if (app.export_mode == 1) {
-        // Images only
         canvas = img.pixels;
     } else if (app.export_mode == 0) {
-        // Dots only on BG color
         canvas.resize(img.w * img.h * 4);
         uint8_t br=(uint8_t)app.export_bg_r,bg=(uint8_t)app.export_bg_g,bb=(uint8_t)app.export_bg_b;
         for (int p=0;p<img.w*img.h;++p){
@@ -1237,29 +1323,36 @@ static void draw_panel_export_preview(App& app) {
         }
         render_pts_to_canvas(canvas,img,app.export_pt_size,app.export_opacity,app.export_border,app.export_circle);
     } else {
-        // Combined
         canvas = img.pixels;
         render_pts_to_canvas(canvas,img,app.export_pt_size,app.export_opacity,app.export_border,app.export_circle);
     }
 
-    // Upload as SDL texture and display
-    SDL_Surface* surf = SDL_CreateSurfaceFrom(img.w,img.h,SDL_PIXELFORMAT_RGBA32,
-                                               canvas.data(),img.w*4);
-    SDL_Texture* tex = surf ? SDL_CreateTextureFromSurface(app.renderer, surf) : nullptr;
-    SDL_DestroySurface(surf);
+    // Update persistent preview texture (must survive until after RenderPresent)
+    if (app.preview_tex && (app.preview_tex_w != img.w || app.preview_tex_h != img.h)) {
+        SDL_DestroyTexture(app.preview_tex);
+        app.preview_tex = nullptr;
+    }
+    if (!app.preview_tex) {
+        app.preview_tex = SDL_CreateTexture(app.renderer, SDL_PIXELFORMAT_RGBA32,
+                                             SDL_TEXTUREACCESS_STREAMING, img.w, img.h);
+        app.preview_tex_w = img.w;
+        app.preview_tex_h = img.h;
+    }
+    if (app.preview_tex) {
+        SDL_UpdateTexture(app.preview_tex, nullptr, canvas.data(), img.w * 4);
+    }
 
     ImVec2 avail = ImGui::GetContentRegionAvail();
-    if (tex && avail.x > 0 && avail.y > 0) {
+    if (app.preview_tex && avail.x > 0 && avail.y > 0) {
         float scale = std::min(avail.x/(float)img.w, avail.y/(float)img.h);
         float dw = img.w * scale, dh = img.h * scale;
         float ox = (avail.x - dw)*0.5f, oy = (avail.y - dh)*0.5f;
         ImVec2 cp = ImGui::GetCursorScreenPos();
         ImGui::GetWindowDrawList()->AddImage(
-            (ImTextureID)(uintptr_t)tex,
+            (ImTextureID)(uintptr_t)app.preview_tex,
             ImVec2(cp.x+ox, cp.y+oy),
             ImVec2(cp.x+ox+dw, cp.y+oy+dh));
     }
-    if (tex) SDL_DestroyTexture(tex);
 
     // Frame counter HUD overlay
     {
@@ -1304,29 +1397,25 @@ static void run_ffmpeg_from_pngs(App& app, const std::string& tmp,
     auto norm = [](std::string s){ for(char&c:s) if(c=='\\')c='/'; return s; };
     std::string pat  = norm((fs::path(tmp)/pat_prefix).string()) + "_%05d.png";
     std::string outn = norm(out_path);
-    // Build candidate list: user path, then common locations
-    std::vector<std::string> bins;
-    if (app.ffmpeg_path[0]) bins.push_back(app.ffmpeg_path);
-    bins.push_back("ffmpeg");
-    bins.push_back("ffmpeg.exe");
-    bins.push_back("/usr/bin/ffmpeg");
-    bins.push_back("/usr/local/bin/ffmpeg");
-    int ret = 127;
-    for (auto& bin : bins) {
-        std::string cmd = "\"" + bin + "\" -y -framerate " +
-                          std::to_string((int)app.export_fps) +
-                          " -i \"" + pat + "\" -c:v libx264 -pix_fmt yuv420p \"" +
-                          outn + "\" 2>&1";
-        SDL_Log("Try: %s", cmd.c_str());
-        ret = system(cmd.c_str());
-        if (ret == 0) break;
+    std::string ffbin = find_ffmpeg(app);
+    if (ffbin.empty()) {
+        app.pipeline_log = "ffmpeg not found! Install with: sudo apt install ffmpeg";
+        app.export_status = "PNG frames saved to: " + tmp;
+        SDL_Log("%s", app.pipeline_log.c_str());
+        return;
     }
+    std::string cmd = "\"" + ffbin + "\" -y -framerate " +
+                      std::to_string((int)app.export_fps) +
+                      " -i \"" + pat + "\" -c:v libx264 -pix_fmt yuv420p \"" +
+                      outn + "\" 2>&1";
+    SDL_Log("Running: %s", cmd.c_str());
+    int ret = system(cmd.c_str());
     if (ret==0) {
         app.pipeline_log = "Saved: " + out_path;
         app.export_status.clear();
     } else {
-        app.pipeline_log = "ffmpeg not found!";
-        app.export_status = "Install ffmpeg or set path. PNG frames: " + tmp;
+        app.pipeline_log = "ffmpeg encode failed (code " + std::to_string(ret) + ")";
+        app.export_status = "PNG frames saved to: " + tmp;
     }
     SDL_Log("%s", app.pipeline_log.c_str());
 }
@@ -1376,7 +1465,7 @@ static void render_pts_to_canvas(std::vector<uint8_t>& canvas, const ImageEntry&
 }
 
 // Mode 0: annotation dots only
-static void export_video_annotation_only(App& app) {
+static void export_video_annotation_only(App& app, const std::string& out_path) {
     auto frames = get_export_frames(app);
     if (frames.empty()) { app.export_status="No frames to export"; return; }
     std::string tmp = make_tmp_dir(app.base_path);
@@ -1384,7 +1473,6 @@ static void export_video_annotation_only(App& app) {
     uint8_t br=(uint8_t)app.export_bg_r, bg=(uint8_t)app.export_bg_g, bb=(uint8_t)app.export_bg_b;
     for (int fi=0;fi<total;++fi) {
         const ImageEntry& img=app.images[frames[fi]];
-        // Solid background
         std::vector<uint8_t> canvas(img.w*img.h*4);
         for (int p=0;p<img.w*img.h;++p) {
             canvas[p*4+0]=br; canvas[p*4+1]=bg; canvas[p*4+2]=bb; canvas[p*4+3]=255;
@@ -1394,12 +1482,11 @@ static void export_video_annotation_only(App& app) {
         stbi_write_png(fn,img.w,img.h,4,canvas.data(),img.w*4);
         app.export_progress = (float)(fi+1)/total;
     }
-    std::string dir=app.export_dir[0]?app.export_dir:app.base_path;
-    run_ffmpeg_from_pngs(app,tmp,"annot",total,(fs::path(dir)/"video_annotation.mp4").string());
+    run_ffmpeg_from_pngs(app,tmp,"annot",total,out_path);
 }
 
 // Mode 1: images only — raw frames
-static void export_video_images_only(App& app) {
+static void export_video_images_only(App& app, const std::string& out_path) {
     auto frames = get_export_frames(app);
     if (frames.empty()) { app.export_status="No frames to export"; return; }
     std::string tmp = make_tmp_dir(app.base_path);
@@ -1411,12 +1498,11 @@ static void export_video_images_only(App& app) {
         stbi_write_png(fn,img.w,img.h,4,img.pixels.data(),img.w*4);
         app.export_progress=(float)(fi+1)/total;
     }
-    std::string dir=app.export_dir[0]?app.export_dir:app.base_path;
-    run_ffmpeg_from_pngs(app,tmp,"frame",total,(fs::path(dir)/"video_images.mp4").string());
+    run_ffmpeg_from_pngs(app,tmp,"frame",total,out_path);
 }
 
 // Mode 2: combined — image with dots overlay
-static void export_video_combined(App& app) {
+static void export_video_combined(App& app, const std::string& out_path) {
     auto frames = get_export_frames(app);
     if (frames.empty()) { app.export_status="No frames to export"; return; }
     std::string tmp = make_tmp_dir(app.base_path);
@@ -1430,8 +1516,7 @@ static void export_video_combined(App& app) {
         stbi_write_png(fn,img.w,img.h,4,canvas.data(),img.w*4);
         app.export_progress=(float)(fi+1)/total;
     }
-    std::string dir=app.export_dir[0]?app.export_dir:app.base_path;
-    run_ffmpeg_from_pngs(app,tmp,"combined",total,(fs::path(dir)/"video_combined.mp4").string());
+    run_ffmpeg_from_pngs(app,tmp,"combined",total,out_path);
 }
 
 static void draw_panel_animation(App& app) {
@@ -1605,14 +1690,54 @@ static void draw_panel_animation(App& app) {
     }
     ImGui::Spacing();
 
-    // ── ffmpeg path ───────────────────────────────────────────────────────────
-    ImGui::SeparatorText("ffmpeg");
+    // ── ffmpeg status ──────────────────────────────────────────────────────────
+    {
+        std::string ffbin = find_ffmpeg(app);
+        if (ffbin.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255,100,60,255));
+            ImGui::TextWrapped("ffmpeg not found. Install: sudo apt install ffmpeg");
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::TextDisabled("ffmpeg: %s", ffbin.c_str());
+        }
+    }
+    ImGui::Spacing();
+
+    // ── Output name + dir ─────────────────────────────────────────────────────
+    ImGui::SeparatorText("Output");
+    ImGui::Text("Name"); ImGui::SameLine(52);
     ImGui::SetNextItemWidth(-1);
-    ImGui::InputText("##ffp", app.ffmpeg_path, sizeof(app.ffmpeg_path));
+    ImGui::InputText("##vname", app.export_stem, sizeof(app.export_stem));
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Leave empty to auto-detect (tries ffmpeg, ffmpeg.exe,\n"
-                          "/usr/bin/ffmpeg). On Windows/WSL enter full path, e.g.\n"
-                          "C:/ffmpeg/bin/ffmpeg.exe");
+        ImGui::SetTooltip("Base name for exported files.\n"
+                          "Video: <name>_dots.mp4 / <name>_images.mp4 / <name>_combined.mp4\n"
+                          "CSV:   <name>.csv");
+
+    {
+        char dir_display[64] = {};
+        if (app.export_dir[0] != '\0') {
+            fs::path dp(app.export_dir);
+            std::string tail = dp.filename().string();
+            if (tail.empty()) tail = dp.string();
+            if (tail.size() > 24) tail = "…" + tail.substr(tail.size() - 23);
+            snprintf(dir_display, sizeof(dir_display), "%s", tail.c_str());
+        } else {
+            snprintf(dir_display, sizeof(dir_display), "(exe dir)");
+        }
+        ImGui::Text("Dir"); ImGui::SameLine(52);
+        ImGui::TextDisabled("%s", dir_display);
+        if (app.export_dir[0] != '\0' && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", app.export_dir);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Browse##vdir")) {
+            app.folder_dialog_open = true;
+            SDL_ShowOpenFolderDialog(on_folder_dialog, &app, app.window, nullptr, false);
+        }
+        if (app.export_dir[0] != '\0') {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset##vdir")) app.export_dir[0] = '\0';
+        }
+    }
     ImGui::Spacing();
 
     // ── Progress bar ──────────────────────────────────────────────────────────
@@ -1625,15 +1750,20 @@ static void draw_panel_animation(App& app) {
     }
 
     // ── Render button ─────────────────────────────────────────────────────────
-    const char* mnames[]={"video_annotation.mp4","video_images.mp4","video_combined.mp4"};
+    std::string dir_out = app.export_dir[0] ? app.export_dir : app.base_path;
+    std::string stem_s(app.export_stem);
+    const char* suffixes[]={"_dots.mp4","_images.mp4","_combined.mp4"};
+    std::string out_name = stem_s + suffixes[app.export_mode];
+    std::string out_path = (fs::path(dir_out) / out_name).string();
+
     ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(28,70,28,255));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(42,105,42,255));
-    char exp_lbl[64]; snprintf(exp_lbl,sizeof(exp_lbl),"▶ RENDER  %s",mnames[app.export_mode]);
+    char exp_lbl[128]; snprintf(exp_lbl,sizeof(exp_lbl),"▶ RENDER  %s",out_name.c_str());
     if (ImGui::Button(exp_lbl, ImVec2(-1,32))) {
         app.export_progress=0.f; app.export_status.clear(); app.export_playing=false;
-        if      (app.export_mode==0) export_video_annotation_only(app);
-        else if (app.export_mode==1) export_video_images_only(app);
-        else                          export_video_combined(app);
+        if      (app.export_mode==0) export_video_annotation_only(app, out_path);
+        else if (app.export_mode==1) export_video_images_only(app, out_path);
+        else                          export_video_combined(app, out_path);
         app.export_progress=1.f;
     }
     ImGui::PopStyleColor(2);
@@ -1876,33 +2006,64 @@ static void draw_panel_images(App& app) {
             ImGui::EndDragDropTarget();
         }
 
-        // Delete folder button (×) — only empty folders or moves images to root
+        // Delete folder button (×) — opens confirmation
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(80,22,22,220));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(130,35,35,255));
-        if (ImGui::SmallButton("×")) {
-            // Move all images in this folder to "(root)"
-            std::string root_key = "(root)";
-            bool root_exists=false;
-            for (auto& g:app.folder_order) if(g==root_key){root_exists=true;break;}
-            if (!root_exists) app.folder_order.insert(app.folder_order.begin(),root_key);
-            app.folder_open[root_key]=true;
-            for (auto& img:app.images)
-                if(img.folder_group==gkey) img.folder_group=root_key;
-            app.folder_order.erase(app.folder_order.begin()+gi);
-            ImGui::PopStyleColor(2); ImGui::PopID(); any_break=true; break;
+        char delbtn[32]; snprintf(delbtn,sizeof(delbtn),"×##fdel%d",gi);
+        if (ImGui::SmallButton(delbtn)) {
+            app.folder_pending_delete = gkey;
+            ImGui::OpenPopup("Delete Folder?##confirm");
         }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Delete folder (images moved to root)");
-        if (!any_break) ImGui::PopStyleColor(2);
+        ImGui::PopStyleColor(2);
+
+        // Confirmation popup (rendered once per frame at the folder level)
+        if (app.folder_pending_delete == gkey) {
+            if (ImGui::BeginPopupModal("Delete Folder?##confirm", nullptr,
+                    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+                ImGui::Text("Delete folder \"%s\"?", gkey.c_str());
+                if (!group_imgs.empty())
+                    ImGui::TextDisabled("%d image(s) will be moved to (root).", (int)group_imgs.size());
+                ImGui::Spacing();
+                float bw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(140,35,35,255));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(200,50,50,255));
+                if (ImGui::Button("Delete", ImVec2(bw2, 0))) {
+                    std::string root_key = "(root)";
+                    bool root_exists=false;
+                    for (auto& g:app.folder_order) if(g==root_key){root_exists=true;break;}
+                    if (!root_exists) app.folder_order.insert(app.folder_order.begin(),root_key);
+                    app.folder_open[root_key]=true;
+                    for (auto& imgg:app.images)
+                        if(imgg.folder_group==gkey) imgg.folder_group=root_key;
+                    app.folder_order.erase(app.folder_order.begin()+gi);
+                    app.folder_pending_delete.clear();
+                    ImGui::CloseCurrentPopup();
+                    ImGui::PopStyleColor(2);
+                    ImGui::EndPopup();
+                    ImGui::PopID();
+                    any_break=true; break;
+                }
+                ImGui::PopStyleColor(2);
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel", ImVec2(bw2, 0))) {
+                    app.folder_pending_delete.clear();
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
+        }
 
         if (!is_open) { ImGui::PopID(); continue; }
 
-        // ── Image rows ────────────────────────────────────────────────────────
+        // ── Image rows with drag-drop reorder ─────────────────────────────────
         ImGui::Indent(12.f);
-        for (int i : group_imgs) {
+        for (int li = 0; li < (int)group_imgs.size(); ++li) {
+            int i = group_imgs[li];
             ImGui::PushID(i);
-            const auto& img = app.images[i];
+            auto& img = app.images[i];
             bool is_cur = (i == app.cur);
 
             bool sel=(i<(int)app.img_selected.size())&&app.img_selected[i];
@@ -1931,6 +2092,50 @@ static void draw_panel_images(App& app) {
                 ImGui::SetTooltip("%s\n%dx%d  %d pts",
                     img.path.string().c_str(),img.w,img.h,(int)img.pts.size());
 
+            // Drag source — drag image to reorder or move between folders
+            if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+                ImGui::SetDragDropPayload("IMAGE_REORDER", &i, sizeof(int));
+                ImGui::TextDisabled("Move: %s", name.c_str());
+                ImGui::EndDragDropSource();
+            }
+            // Drop target — reorder within folder or accept from other folder
+            if (ImGui::BeginDragDropTarget()) {
+                if (auto* payload = ImGui::AcceptDragDropPayload("IMAGE_REORDER")) {
+                    int src_idx = *(const int*)payload->Data;
+                    if (src_idx != i && src_idx >= 0 && src_idx < (int)app.images.size()) {
+                        // Move source image to this folder if different
+                        app.images[src_idx].folder_group = gkey;
+                        // Reorder: swap positions in the images vector
+                        if (src_idx < i) {
+                            // Move src forward to just before i
+                            ImageEntry tmp_e = std::move(app.images[src_idx]);
+                            bool tmp_s = src_idx < (int)app.img_selected.size() ? app.img_selected[src_idx] : false;
+                            app.images.erase(app.images.begin() + src_idx);
+                            app.img_selected.erase(app.img_selected.begin() + src_idx);
+                            int new_pos = std::min(i - 1, (int)app.images.size());
+                            app.images.insert(app.images.begin() + new_pos, std::move(tmp_e));
+                            app.img_selected.insert(app.img_selected.begin() + new_pos, tmp_s);
+                            // Fix cur
+                            if (app.cur == src_idx) app.cur = new_pos;
+                            else if (app.cur > src_idx && app.cur <= new_pos) app.cur--;
+                        } else {
+                            // Move src backward to just after i
+                            ImageEntry tmp_e = std::move(app.images[src_idx]);
+                            bool tmp_s = src_idx < (int)app.img_selected.size() ? app.img_selected[src_idx] : false;
+                            app.images.erase(app.images.begin() + src_idx);
+                            app.img_selected.erase(app.img_selected.begin() + src_idx);
+                            int new_pos = std::min(i + 1, (int)app.images.size());
+                            app.images.insert(app.images.begin() + new_pos, std::move(tmp_e));
+                            app.img_selected.insert(app.img_selected.begin() + new_pos, tmp_s);
+                            if (app.cur == src_idx) app.cur = new_pos;
+                            else if (app.cur >= new_pos && app.cur < src_idx) app.cur++;
+                        }
+                        app.selected_pt = -1;
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
+
             // Right-click: move to folder
             if (ImGui::BeginPopupContextItem("##imgctx")) {
                 ImGui::TextDisabled("Image: %s", name.c_str());
@@ -1939,7 +2144,6 @@ static void draw_panel_images(App& app) {
                     for (auto& gname2:app.folder_order) {
                         if (gname2==gkey) continue;
                         if (ImGui::MenuItem(gname2.c_str())) {
-                            // Move all selected or just this one
                             int sel_cnt2=0;
                             for (bool s:app.img_selected) if(s)++sel_cnt2;
                             if (sel_cnt2>1) {
@@ -1965,8 +2169,18 @@ static void draw_panel_images(App& app) {
                 ImGui::PopID();
                 any_break=true; break;
             }
-            ImGui::PopStyleColor(2);  // only reached if × was NOT clicked
+            ImGui::PopStyleColor(2);
             ImGui::PopID();
+        }
+
+        // Drop target on folder header — accept image drops to move into this folder
+        if (ImGui::BeginDragDropTarget()) {
+            if (auto* payload = ImGui::AcceptDragDropPayload("IMAGE_REORDER")) {
+                int src_idx = *(const int*)payload->Data;
+                if (src_idx >= 0 && src_idx < (int)app.images.size())
+                    app.images[src_idx].folder_group = gkey;
+            }
+            ImGui::EndDragDropTarget();
         }
         ImGui::Unindent(12.f);
         ImGui::Separator();
@@ -1974,7 +2188,7 @@ static void draw_panel_images(App& app) {
     }
 
     ImGui::EndChild();
-    ImGui::TextDisabled("← → nav  |  RMB = move folder  |  drag header = reorder");
+    ImGui::TextDisabled("← → nav  |  RMB = move  |  drag = reorder");
     ImGui::End();
 }
 
@@ -3063,16 +3277,6 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i)
         add_image(app, argv[i]);
 
-    // ── Diagnostic: verify the renderer can push a frame ─────────────────────
-    // Render a bright test frame before entering the main loop.  If this
-    // blocks, the problem is in SDL's present path, not ImGui.
-    SDL_Log("DIAG: test frame — RenderClear...");
-    SDL_SetRenderDrawColor(app.renderer, 255, 0, 255, 255); // magenta
-    SDL_RenderClear(app.renderer);
-    SDL_Log("DIAG: test frame — RenderPresent...");
-    SDL_RenderPresent(app.renderer);
-    SDL_Log("DIAG: test frame — done (if you see this, present works)");
-
     // ── Main Loop ─────────────────────────────────────────────────────────────
     // Use SDL_PollEvent + SDL_Delay instead of SDL_WaitEventTimeout.
     // SDL_WaitEventTimeout blocks on select()/poll() of the display-server
@@ -3081,7 +3285,6 @@ int main(int argc, char* argv[]) {
     //   • Continuous  (≤16 ms)  — cursor hovering canvas, live preview, pan.
     //   • Idle        (16 ms)   — sleep then re-check for events.
     bool needs_redraw = true;   // always draw the very first frame
-    int  diag_frames  = 0;      // log first few frames for diagnostics
 
     while (app.running) {
         // ── Determine whether we need continuous updates this iteration ──────
@@ -3206,22 +3409,14 @@ int main(int argc, char* argv[]) {
         if (!needs_redraw) continue;   // nothing changed — skip the frame entirely
         needs_redraw = false;
 
-        bool diag = (diag_frames < 3);
-        if (diag) SDL_Log("DIAG frame %d: begin render", diag_frames);
-
         // ── Build and render the ImGui frame ─────────────────────────────────
-        if (diag) SDL_Log("DIAG frame %d: SDLRenderer3_NewFrame...", diag_frames);
         ImGui_ImplSDLRenderer3_NewFrame();
-        if (diag) SDL_Log("DIAG frame %d: SDL3_NewFrame...", diag_frames);
         ImGui_ImplSDL3_NewFrame();
-        if (diag) SDL_Log("DIAG frame %d: ImGui::NewFrame...", diag_frames);
         ImGui::NewFrame();
 
-        if (diag) SDL_Log("DIAG frame %d: DockSpace...", diag_frames);
         ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(),
             ImGuiDockNodeFlags_PassthruCentralNode);
 
-        if (diag) SDL_Log("DIAG frame %d: draw panels...", diag_frames);
         draw_panel_images(app);
         draw_panel_annotations(app);
         draw_panel_animation(app);
@@ -3229,20 +3424,15 @@ int main(int argc, char* argv[]) {
         draw_canvas(app);
         draw_statusbar(app);
 
-        if (diag) SDL_Log("DIAG frame %d: ImGui::Render...", diag_frames);
         ImGui::Render();
-        if (diag) SDL_Log("DIAG frame %d: SDL_RenderClear...", diag_frames);
         SDL_SetRenderDrawColor(app.renderer, 18, 18, 20, 255);
         SDL_RenderClear(app.renderer);
-        if (diag) SDL_Log("DIAG frame %d: RenderDrawData...", diag_frames);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), app.renderer);
-        if (diag) SDL_Log("DIAG frame %d: SDL_RenderPresent...", diag_frames);
         SDL_RenderPresent(app.renderer);
-        if (diag) SDL_Log("DIAG frame %d: present done ✓", diag_frames);
-        ++diag_frames;
     }
 
     // Cleanup
+    if (app.preview_tex) SDL_DestroyTexture(app.preview_tex);
     if (default_cursor) SDL_DestroyCursor(default_cursor);
     for (auto& img : app.images)
         SDL_DestroyTexture(img.tex);
