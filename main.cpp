@@ -179,9 +179,6 @@ struct App {
     int          preview_tex_w = 0;
     int          preview_tex_h = 0;
 
-    // Folder delete confirmation
-    std::string  folder_pending_delete;
-
 
 
 
@@ -535,8 +532,8 @@ static void export_csv(App& app) {
         if (!export_all && (idx >= (int)app.img_selected.size() || !app.img_selected[idx]))
             continue;
         const auto& img = app.images[idx];
-        // Use display_name for the file column (matches what Load CSV expects)
-        const std::string& fname = img.display_name.empty()
+        // Build file key as a value (NOT a reference — path.filename().string() returns a temporary)
+        std::string fname = img.display_name.empty()
             ? img.path.filename().string() : img.display_name;
         for (const auto& pt : img.pts) {
             std::string cls = pt.class_id < (int)app.classes.size()
@@ -633,7 +630,7 @@ static void apply_csv_to_images(App& app, const std::string& csv_path) {
         // Find matching image by display_name or filename
         ImageEntry* target_img = nullptr;
         for (auto& img : app.images) {
-            const std::string& dn = img.display_name.empty()
+            std::string dn = img.display_name.empty()
                 ? img.path.filename().string() : img.display_name;
             if (dn == row_file) { target_img = &img; break; }
         }
@@ -1967,9 +1964,6 @@ static void draw_panel_images(App& app) {
     }
 
     bool any_break = false;
-    int deferred_action = 0;  // 0=none, 1=keep images, 2=delete all, 3=delete empty
-    std::string deferred_folder;
-    int deferred_gi = -1;
     for (int gi=0;gi<(int)app.folder_order.size()&&!any_break;++gi) {
         const std::string& gkey = app.folder_order[gi];
         ImGui::PushID(gi);
@@ -1993,7 +1987,7 @@ static void draw_panel_images(App& app) {
         ImGui::PopStyleVar();
         ImGui::SameLine();
 
-        // Collapsing header — drag-and-drop source
+        // Collapsing header
         std::string hdr = gkey + " (" + std::to_string(group_imgs.size()) + ")";
         ImGui::PushStyleColor(ImGuiCol_Header,       IM_COL32(22,34,50,255));
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered,IM_COL32(32,52,80,255));
@@ -2003,23 +1997,9 @@ static void draw_panel_images(App& app) {
         ImGui::PopStyleColor(3);
         is_open = header_open;
 
-        // Right-click context menu — must be immediately after CollapsingHeader
-        // before any drag-drop that might steal the item focus
+        // Right-click context menu for subfolder creation
         if (ImGui::BeginPopupContextItem("##folderctx")) {
-            ImGui::TextDisabled("Folder: %s (%d)", gkey.c_str(), (int)group_imgs.size());
-            ImGui::Separator();
-            if (!group_imgs.empty()) {
-                if (ImGui::MenuItem("Remove folder (keep images)")) {
-                    deferred_action = 1; deferred_folder = gkey; deferred_gi = gi;
-                }
-                if (ImGui::MenuItem("Delete folder + all images")) {
-                    deferred_action = 2; deferred_folder = gkey; deferred_gi = gi;
-                }
-            } else {
-                if (ImGui::MenuItem("Delete empty folder")) {
-                    deferred_action = 3; deferred_folder = gkey; deferred_gi = gi;
-                }
-            }
+            ImGui::TextDisabled("Folder: %s", gkey.c_str());
             ImGui::Separator();
             if (ImGui::BeginMenu("New subfolder")) {
                 static char sub_buf[64] = {};
@@ -2039,6 +2019,32 @@ static void draw_panel_images(App& app) {
                 }
                 ImGui::EndMenu();
             }
+            if (!group_imgs.empty()) {
+                if (ImGui::MenuItem("Dissolve (keep images)")) {
+                    // Move images to parent or (root)
+                    std::string parent;
+                    auto slash = gkey.rfind('/');
+                    if (slash != std::string::npos)
+                        parent = gkey.substr(0, slash);
+                    else
+                        parent = "(root)";
+                    bool pexists=false;
+                    for (auto& g:app.folder_order) if(g==parent){pexists=true;break;}
+                    if (!pexists) { app.folder_order.push_back(parent); app.folder_open[parent]=true; }
+                    for (auto& imgg:app.images)
+                        if(imgg.folder_group==gkey) imgg.folder_group=parent;
+                    app.folder_order.erase(app.folder_order.begin()+gi);
+                    ImGui::EndPopup(); ImGui::PopID();
+                    any_break=true; break;
+                }
+            }
+            if (ImGui::MenuItem("Delete folder + all images")) {
+                for (int di=(int)app.images.size()-1;di>=0;--di)
+                    if(app.images[di].folder_group==gkey) remove_image(app,di);
+                app.folder_order.erase(app.folder_order.begin()+gi);
+                ImGui::EndPopup(); ImGui::PopID();
+                any_break=true; break;
+            }
             ImGui::EndPopup();
         }
 
@@ -2048,7 +2054,7 @@ static void draw_panel_images(App& app) {
             ImGui::TextDisabled("Moving folder: %s", gkey.c_str());
             ImGui::EndDragDropSource();
         }
-        // Drop target
+        // Drop target — accept both folder reorder and image drops
         if (ImGui::BeginDragDropTarget()) {
             if (auto* payload = ImGui::AcceptDragDropPayload("FOLDER_REORDER")) {
                 int src = *(const int*)payload->Data;
@@ -2060,11 +2066,6 @@ static void draw_panel_images(App& app) {
                     app.folder_order.insert(app.folder_order.begin()+ins, moved);
                 }
             }
-            ImGui::EndDragDropTarget();
-        }
-
-        // (Drag-drop target on folder header for image drops)
-        if (ImGui::BeginDragDropTarget()) {
             if (auto* payload = ImGui::AcceptDragDropPayload("IMAGE_REORDER")) {
                 int src_idx = *(const int*)payload->Data;
                 if (src_idx >= 0 && src_idx < (int)app.images.size())
@@ -2208,27 +2209,6 @@ static void draw_panel_images(App& app) {
         ImGui::Unindent(12.f);
         ImGui::Separator();
         ImGui::PopID();
-    }
-
-    // ── Execute deferred folder actions (safe: no iterators held) ─────────────
-    if (deferred_action > 0 && deferred_gi >= 0 && deferred_gi < (int)app.folder_order.size()
-        && app.folder_order[deferred_gi] == deferred_folder) {
-        if (deferred_action == 1) {
-            // Keep images, move to root
-            std::string root_key = "(root)";
-            bool root_exists=false;
-            for (auto& g:app.folder_order) if(g==root_key){root_exists=true;break;}
-            if (!root_exists) { app.folder_order.insert(app.folder_order.begin(),root_key); app.folder_open[root_key]=true; deferred_gi++; }
-            for (auto& imgg:app.images)
-                if(imgg.folder_group==deferred_folder) imgg.folder_group=root_key;
-            app.folder_order.erase(app.folder_order.begin()+deferred_gi);
-        } else if (deferred_action == 2) {
-            for (int di=(int)app.images.size()-1;di>=0;--di)
-                if(app.images[di].folder_group==deferred_folder) remove_image(app,di);
-            app.folder_order.erase(app.folder_order.begin()+deferred_gi);
-        } else if (deferred_action == 3) {
-            app.folder_order.erase(app.folder_order.begin()+deferred_gi);
-        }
     }
 
     ImGui::EndChild();
