@@ -177,7 +177,7 @@ struct App {
     int   last_preview_hash = 0;
 
     // Auto Zoom: when ON, shows image at actual 100% size; when OFF (default), fits to canvas
-    bool  auto_zoom        = false;
+    bool  auto_zoom        = true;
 
     // Preview texture (persists across frames — destroyed after RenderPresent)
     SDL_Texture* preview_tex   = nullptr;
@@ -431,6 +431,14 @@ static void add_images_from_folder(App& app, const std::string& folder) {
         if (!entry.is_regular_file(ec)) continue;
         if (!is_image_ext(entry.path()) && !is_anim_ext(entry.path())) continue;
 
+        // Skip files inside render output folders (coordlabeler_anim, *_dots_*, *_images_*, *_combined_*)
+        std::string parent_name = entry.path().parent_path().filename().string();
+        if (parent_name == "coordlabeler_anim"
+            || parent_name.find("_dots_") != std::string::npos
+            || parent_name.find("_images_") != std::string::npos
+            || parent_name.find("_combined_") != std::string::npos)
+            continue;
+
         // Build folder group from relative path: root_name/sub1/sub2
         fs::path rel = fs::relative(entry.path().parent_path(), root.parent_path(), ec);
         std::string group = rel.string();
@@ -538,13 +546,13 @@ static void fit_image(App& app) {
     if (app.cur < 0 || app.images.empty() || app.canvas_size.x <= 0) return;
     const auto& img = app.images[app.cur];
     if (app.auto_zoom) {
-        // Show at actual 100% size, centered
-        app.zoom = 1.0f;
-    } else {
         // Fit to canvas
         float sx = app.canvas_size.x / (float)img.w;
         float sy = app.canvas_size.y / (float)img.h;
         app.zoom = std::min(sx, sy) * 0.94f;
+    } else {
+        // Actual 100% size
+        app.zoom = 1.0f;
     }
     app.pan_x = (app.canvas_size.x - img.w * app.zoom) * 0.5f;
     app.pan_y = (app.canvas_size.y - img.h * app.zoom) * 0.5f;
@@ -891,9 +899,9 @@ static void auto_place_drones_for(App& app, int img_idx) {
     float bg_b    = app.bg_touch_boost;
     float gw_sc   = app.grad_weight_scale;
     float p_dens  = app.smart_mode ? app.smart_poisson       : app.poisson_density;
-    // Smart mode always disables fill drones
-    bool  do_fill = app.smart_mode ? false                   : app.auto_infill;
-    int   fill_p  = app.smart_mode ? 0                       : app.fill_pct;
+    // Fill drones only when explicitly enabled via checkbox
+    bool  do_fill = app.auto_infill;
+    int   fill_p  = app.fill_pct;
     int   N       = app.dist_perimeter_n;
 
     const int      w   = img.w;
@@ -1486,22 +1494,6 @@ static void run_ffmpeg_from_pngs(App& app, const std::string& tmp,
     if (ret==0) {
         app.pipeline_log = "Saved: " + out_path;
         app.export_status.clear();
-        // Copy PNG frames to a subfolder next to the video
-        std::string frames_dir = out_path;
-        // Strip .mp4 extension
-        if (frames_dir.size() > 4) frames_dir.resize(frames_dir.size() - 4);
-        std::error_code ec;
-        fs::create_directories(frames_dir, ec);
-        if (!ec) {
-            for (auto& entry : fs::directory_iterator(tmp, ec)) {
-                if (entry.is_regular_file(ec) && entry.path().extension() == ".png") {
-                    fs::copy_file(entry.path(),
-                        fs::path(frames_dir) / entry.path().filename(),
-                        fs::copy_options::overwrite_existing, ec);
-                }
-            }
-            app.pipeline_log += "\nFrames: " + frames_dir;
-        }
     } else {
         app.pipeline_log = "ffmpeg encode failed (code " + std::to_string(ret) + ")";
         app.export_status = "PNG frames saved to: " + tmp;
@@ -1625,6 +1617,21 @@ static void export_video_annotation_only(App& app, const std::string& out_path) 
         app.export_progress = (float)(fi+1)/total;
     }
     run_ffmpeg_from_pngs(app,tmp,"annot",total,out_path);
+    // Save annotation frames to a folder next to the video
+    if (!app.pipeline_log.empty() && app.pipeline_log.rfind("Saved:", 0) == 0) {
+        std::string frames_dir = out_path;
+        if (frames_dir.size() > 4) frames_dir.resize(frames_dir.size() - 4);
+        std::error_code ec;
+        fs::create_directories(frames_dir, ec);
+        if (!ec) {
+            for (auto& entry : fs::directory_iterator(tmp, ec))
+                if (entry.is_regular_file(ec) && entry.path().extension() == ".png")
+                    fs::copy_file(entry.path(),
+                        fs::path(frames_dir) / entry.path().filename(),
+                        fs::copy_options::overwrite_existing, ec);
+            app.pipeline_log += "\nFrames: " + frames_dir;
+        }
+    }
 }
 
 // Mode 1: images only — raw frames
@@ -2091,10 +2098,10 @@ static void draw_panel_images(App& app) {
 
     // ── Auto Zoom toggle ─────────────────────────────────────────────────────
     if (!app.images.empty()) {
-        if (ImGui::Checkbox("Auto Zoom (100%)", &app.auto_zoom))
+        if (ImGui::Checkbox("Auto Zoom", &app.auto_zoom))
             app.pending_fit = true;
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Show image at actual pixel size (Z key).\nWhen off, image fits to canvas.");
+            ImGui::SetTooltip("ON: fit image to canvas (default).\nOFF: show at original pixel size.\nShortcut: Z");
     }
 
     // ── Select All / None / Clear Selected ───────────────────────────────────
@@ -3242,10 +3249,21 @@ static void draw_canvas(App& app) {
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) app.running=false;
             if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)&&app.cur>0) {
                 app.cur--;app.selected_pt=-1;app.pending_fit=true;app.last_complexity=-1.f;
+                // Sync export preview
+                if (!app.export_playing) {
+                    auto ef=get_export_frames(app);
+                    for (int efi=0;efi<(int)ef.size();++efi)
+                        if(ef[efi]==app.cur){app.export_cur_frame=efi;break;}
+                }
             }
             if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)&&
                 app.cur<(int)app.images.size()-1) {
                 app.cur++;app.selected_pt=-1;app.pending_fit=true;app.last_complexity=-1.f;
+                if (!app.export_playing) {
+                    auto ef=get_export_frames(app);
+                    for (int efi=0;efi<(int)ef.size();++efi)
+                        if(ef[efi]==app.cur){app.export_cur_frame=efi;break;}
+                }
             }
             for (int k=0;k<std::min((int)app.classes.size(),8);++k)
                 if(ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1+k))) app.active_cls=k;
