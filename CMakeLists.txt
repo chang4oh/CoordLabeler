@@ -17,6 +17,12 @@ FetchContent_Declare(
 )
 set(SDL_SHARED  OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC  ON  CACHE BOOL "" FORCE)
+# Fix link errors on Ubuntu 22.04: SDL3 detects strlcpy/wcslcpy at configure
+# time but they don't exist as linkable symbols in glibc 2.35
+set(HAVE_STRLCPY OFF CACHE BOOL "" FORCE)
+set(HAVE_STRLCAT OFF CACHE BOOL "" FORCE)
+set(HAVE_WCSLCPY OFF CACHE BOOL "" FORCE)
+set(HAVE_WCSLCAT OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(SDL3)
 
 # Dear ImGui (with docking branch)

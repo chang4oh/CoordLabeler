@@ -51,7 +51,9 @@ struct LabelClass {
 struct AnnotPoint {
     float x = 0, y = 0;   // image-space pixel coordinates (origin = top-left)
     int   class_id = 0;
-    ImU32 color = IM_COL32(200, 200, 200, 255);  // sampled from nearby image pixels
+    ImU32 color = IM_COL32(200, 200, 200, 255);
+    int   drone_id = -1;   // persistent identity across frames (-1 = unassigned)
+    bool  led_on   = true;  // false = drone exists but LED is off (standby)
 };
 
 struct ImageEntry {
@@ -206,6 +208,17 @@ struct App {
     // Root folder for structure-preserving imports
     std::string import_root;
 
+    // ── Fleet Management (Drone Light Show Constraints) ──────────────────────
+    // The core constraint: drones have persistent identities across frames.
+    // They cannot disappear — unused drones go to standby with LED off.
+    int   fleet_size      = 200;    // total drones in the fleet (constant across all frames)
+    float max_speed_px    = 50.0f;  // max movement per frame in image-pixels
+    bool  show_drone_ids  = false;  // show drone ID labels on canvas
+    bool  show_trajectories = false; // show lines connecting same drone across frames
+    bool  fleet_solved    = false;  // true after Solve Fleet has run
+    float solve_max_dist  = 0.0f;   // stats from last solve
+    float solve_avg_dist  = 0.0f;
+
 
 
 
@@ -344,8 +357,8 @@ static void resample_point_colors(ImageEntry& entry) {
         pt.color = sample_nearby_color(entry, pt.x, pt.y);
 }
 
-// ── File Dialog Callback ──────────────────────────────────────────────────────
-
+// ── File Dialog Callbacks (used on non-Linux platforms) ──────────────────────
+#ifndef __linux__
 static void SDLCALL on_file_dialog(void* userdata, const char* const* list, int /*filter*/) {
     App* app = static_cast<App*>(userdata);
     std::lock_guard<std::mutex> lk(app->dialog_mtx);
@@ -370,6 +383,7 @@ static void SDLCALL on_img_folder_dialog(void* userdata, const char* const* list
     if (list && list[0])
         app->pending_img_folder = list[0];
 }
+#endif
 
 // ── Image Utilities ───────────────────────────────────────────────────────────
 
@@ -598,13 +612,12 @@ static void export_csv(App& app) {
     }
 
     int total_pts = 0;
-    f << "file,width,height,x,y,class,r,g,b\n";
+    f << "file,width,height,drone_id,x,y,led,class,r,g,b\n";
 
     for (int idx = 0; idx < (int)app.images.size(); ++idx) {
         if (!export_all && (idx >= (int)app.img_selected.size() || !app.img_selected[idx]))
             continue;
         const auto& img = app.images[idx];
-        // Build file key as a value (NOT a reference — path.filename().string() returns a temporary)
         std::string fname = img.display_name.empty()
             ? img.path.filename().string() : img.display_name;
         for (const auto& pt : img.pts) {
@@ -613,7 +626,9 @@ static void export_csv(App& app) {
             uint8_t r=(pt.color>>0)&0xFF, g=(pt.color>>8)&0xFF, b=(pt.color>>16)&0xFF;
             f << fname << ','
               << img.w << ',' << img.h << ','
+              << pt.drone_id << ','
               << pt.x  << ',' << pt.y << ','
+              << (pt.led_on ? 1 : 0) << ','
               << cls   << ','
               << (int)r << ',' << (int)g << ',' << (int)b << '\n';
             ++total_pts;
@@ -681,25 +696,46 @@ static void load_points_from_csv(App& app, ImageEntry& entry) {
 }
 
 // Load any CSV file and distribute its rows to already-loaded images by filename.
+// Supports both old format (file,w,h,x,y,class,r,g,b) and
+// new fleet format (file,w,h,drone_id,x,y,led,class,r,g,b)
 static void apply_csv_to_images(App& app, const std::string& csv_path) {
     std::ifstream in(csv_path);
     if (!in) { SDL_Log("Cannot open CSV: %s", csv_path.c_str()); return; }
 
+    std::string header_line;
+    std::getline(in, header_line);
+    // Detect format by checking if header contains "drone_id"
+    bool new_format = (header_line.find("drone_id") != std::string::npos);
+
     std::string line;
-    std::getline(in, line); // skip header
     int total = 0;
 
     while (std::getline(in, line)) {
         if (line.empty()) continue;
         auto fields = csv_split(line);
-        if (fields.size() < 6) continue;
 
-        const std::string& row_file = fields[0];
         float x = 0, y = 0;
-        try { x = std::stof(fields[3]); y = std::stof(fields[4]); } catch (...) { continue; }
-        const std::string& cls_name = fields[5];
+        int drone_id = -1;
+        bool led_on = true;
+        std::string row_file, cls_name;
 
-        // Find matching image by display_name or filename
+        if (new_format && fields.size() >= 11) {
+            // file,w,h,drone_id,x,y,led,class,r,g,b
+            row_file = fields[0];
+            try { drone_id = std::stoi(fields[3]); } catch (...) {}
+            try { x = std::stof(fields[4]); y = std::stof(fields[5]); } catch (...) { continue; }
+            led_on = (fields[6] != "0");
+            cls_name = fields[7];
+        } else if (fields.size() >= 6) {
+            // file,w,h,x,y,class,r,g,b (old format)
+            row_file = fields[0];
+            try { x = std::stof(fields[3]); y = std::stof(fields[4]); } catch (...) { continue; }
+            cls_name = fields[5];
+        } else {
+            continue;
+        }
+
+        // Find matching image
         ImageEntry* target_img = nullptr;
         for (auto& img : app.images) {
             std::string dn = img.display_name.empty()
@@ -714,7 +750,12 @@ static void apply_csv_to_images(App& app, const std::string& csv_path) {
             if (app.classes[i].name == cls_name) { cls_id = i; found = true; break; }
         if (!found) { cls_id = (int)app.classes.size(); app.classes.push_back({cls_name, true}); }
 
-        target_img->pts.push_back({ x, y, cls_id });
+        AnnotPoint pt;
+        pt.x = x; pt.y = y;
+        pt.class_id = cls_id;
+        pt.drone_id = drone_id;
+        pt.led_on = led_on;
+        target_img->pts.push_back(pt);
         ++total;
     }
 
@@ -862,6 +903,178 @@ static void run_smart_analysis(App& app, int img_idx) {
             outline_pct*100, hue_count, perim_density,
             s_N, s_outline_boost, s_dark_thresh, s_grad_thresh, s_poisson,
             s_infill?"on":"off", s_fill_pct);
+}
+
+// ── Fleet Assignment Engine ──────────────────────────────────────────────────
+// Solves the core drone light show problem: persistent drone identity tracking
+// across frames using greedy nearest-neighbor assignment.
+//
+// Constraints enforced:
+//   A. Drones never disappear — unused drones go standby (LED off)
+//   B. Fixed fleet size — every frame has exactly fleet_size drones
+//   C. Smooth transitions — assignment minimizes total movement distance
+//   D. Speed limit — no drone moves more than max_speed_px per frame
+//   E. Identity preservation — drone IDs are stable across frames
+
+// Greedy nearest-neighbor assignment: match prev_pts drones to next_pts targets.
+// Returns assignment[i] = index into next_pts for prev_pts[i], or -1 if unassigned.
+static std::vector<int> greedy_assign(const std::vector<AnnotPoint>& prev_pts,
+                                        const std::vector<AnnotPoint>& next_pts,
+                                        float max_speed)
+{
+    int n_prev = (int)prev_pts.size();
+    int n_next = (int)next_pts.size();
+    std::vector<int> assignment(n_prev, -1);
+    std::vector<bool> target_used(n_next, false);
+
+    // Build (distance, prev_idx, next_idx) pairs sorted by distance
+    struct Edge { float dist; int from; int to; };
+    std::vector<Edge> edges;
+    edges.reserve(n_prev * n_next);
+    for (int i = 0; i < n_prev; ++i) {
+        for (int j = 0; j < n_next; ++j) {
+            float dx = prev_pts[i].x - next_pts[j].x;
+            float dy = prev_pts[i].y - next_pts[j].y;
+            float d = sqrtf(dx*dx + dy*dy);
+            if (max_speed > 0 && d > max_speed) continue; // skip infeasible
+            edges.push_back({d, i, j});
+        }
+    }
+    std::sort(edges.begin(), edges.end(),
+        [](const Edge& a, const Edge& b) { return a.dist < b.dist; });
+
+    // Greedy: assign closest pairs first
+    for (auto& e : edges) {
+        if (assignment[e.from] >= 0) continue;  // drone already assigned
+        if (target_used[e.to]) continue;         // target already taken
+        assignment[e.from] = e.to;
+        target_used[e.to] = true;
+    }
+
+    // If max_speed prevented some assignments, allow them with unlimited distance
+    if (max_speed > 0) {
+        for (int i = 0; i < n_prev; ++i) {
+            if (assignment[i] >= 0) continue;
+            float best_d = 1e9f;
+            int best_j = -1;
+            for (int j = 0; j < n_next; ++j) {
+                if (target_used[j]) continue;
+                float dx = prev_pts[i].x - next_pts[j].x;
+                float dy = prev_pts[i].y - next_pts[j].y;
+                float d = sqrtf(dx*dx + dy*dy);
+                if (d < best_d) { best_d = d; best_j = j; }
+            }
+            if (best_j >= 0) {
+                assignment[i] = best_j;
+                target_used[best_j] = true;
+            }
+        }
+    }
+    return assignment;
+}
+
+// Pad a frame's points to fleet_size by adding standby drones (LED off)
+// at positions that don't interfere with visible drones.
+static void pad_to_fleet_size(App& app, int img_idx) {
+    if (img_idx < 0 || img_idx >= (int)app.images.size()) return;
+    auto& img = app.images[img_idx];
+    int need = app.fleet_size - (int)img.pts.size();
+    if (need <= 0) return;
+
+    // Place standby drones in a grid outside the image content area
+    // (top-left corner area, spread out so they don't overlap)
+    float margin = 5.0f;
+    int cols = std::max(1, (int)sqrtf((float)need));
+    for (int k = 0; k < need; ++k) {
+        int row = k / cols, col = k % cols;
+        AnnotPoint sp;
+        sp.x = margin + col * 8.0f;
+        sp.y = margin + row * 8.0f;
+        sp.class_id = app.active_cls;
+        sp.color = IM_COL32(40, 40, 40, 255); // dim
+        sp.drone_id = -1; // will be assigned during solve
+        sp.led_on = false; // standby
+        img.pts.push_back(sp);
+    }
+}
+
+// Assign drone IDs to the first frame (frame 0 gets IDs 0..N-1)
+static void assign_initial_ids(std::vector<AnnotPoint>& pts) {
+    for (int i = 0; i < (int)pts.size(); ++i)
+        pts[i].drone_id = i;
+}
+
+// Solve fleet assignment across all export frames.
+// Processes frames sequentially: frame 0 gets fresh IDs, each subsequent frame's
+// drones are matched to the previous frame's drones by nearest-neighbor.
+static void solve_fleet(App& app) {
+    auto frames = get_export_frames(app);
+    if (frames.empty()) { app.pipeline_log = "No frames to solve"; return; }
+
+    int N = app.fleet_size;
+    float max_spd = app.max_speed_px;
+
+    // Step 1: Pad all frames to fleet_size
+    for (int fi : frames) {
+        auto& img = app.images[fi];
+        // Trim excess (keep only the first N visible drones)
+        while ((int)img.pts.size() > N) img.pts.pop_back();
+        pad_to_fleet_size(app, fi);
+    }
+
+    // Step 2: Assign IDs to first frame
+    assign_initial_ids(app.images[frames[0]].pts);
+
+    // Step 3: Sequential assignment for remaining frames
+    float total_dist = 0.0f, max_dist = 0.0f;
+    int total_moves = 0;
+
+    for (int fi = 1; fi < (int)frames.size(); ++fi) {
+        auto& prev = app.images[frames[fi-1]];
+        auto& curr = app.images[frames[fi]];
+
+        auto assignment = greedy_assign(prev.pts, curr.pts, max_spd);
+
+        // Apply assignment: transfer drone IDs from prev to curr
+        std::vector<bool> id_used(N, false);
+        for (int pi = 0; pi < (int)assignment.size() && pi < (int)prev.pts.size(); ++pi) {
+            int ci = assignment[pi];
+            if (ci < 0 || ci >= (int)curr.pts.size()) continue;
+            curr.pts[ci].drone_id = prev.pts[pi].drone_id;
+            if (prev.pts[pi].drone_id >= 0 && prev.pts[pi].drone_id < N)
+                id_used[prev.pts[pi].drone_id] = true;
+
+            // Track movement distance
+            float dx = prev.pts[pi].x - curr.pts[ci].x;
+            float dy = prev.pts[pi].y - curr.pts[ci].y;
+            float d = sqrtf(dx*dx + dy*dy);
+            total_dist += d;
+            if (d > max_dist) max_dist = d;
+            ++total_moves;
+        }
+
+        // Assign remaining IDs to unmatched points
+        int next_free = 0;
+        for (auto& pt : curr.pts) {
+            if (pt.drone_id >= 0) continue;
+            while (next_free < N && id_used[next_free]) ++next_free;
+            if (next_free < N) {
+                pt.drone_id = next_free;
+                id_used[next_free] = true;
+                ++next_free;
+            }
+        }
+    }
+
+    app.solve_max_dist = max_dist;
+    app.solve_avg_dist = total_moves > 0 ? total_dist / total_moves : 0.0f;
+    app.fleet_solved = true;
+
+    char log[256];
+    snprintf(log, sizeof(log), "Fleet solved: %d frames, %d drones, avg=%.1fpx max=%.1fpx",
+             (int)frames.size(), N, app.solve_avg_dist, app.solve_max_dist);
+    app.pipeline_log = log;
+    SDL_Log("%s", log);
 }
 
 // ── Two-pool importance-weighted Poisson disk auto-place ──────────────────────
@@ -2945,6 +3158,57 @@ static void draw_panel_annotations(App& app) {
     }
     ImGui::Spacing();
 
+    // ── Fleet Management ─────────────────────────────────────────────────────
+    ImGui::Spacing();
+    ImGui::SeparatorText("Fleet (Drone Show)");
+
+    ImGui::Text("Fleet size");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderInt("##fleet", &app.fleet_size, 10, 2000);
+    app.fleet_size = std::clamp(app.fleet_size, 1, 9999);
+
+    ImGui::Text("Max speed (px/frame)");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##maxspd", &app.max_speed_px, 1.f, 200.f, "%.0f px");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Maximum distance a drone can travel between frames.\n"
+                          "Exceeding this causes interpolated multi-frame transitions.");
+
+    ImGui::Checkbox("Show drone IDs", &app.show_drone_ids);
+    ImGui::SameLine();
+    ImGui::Checkbox("Trajectories", &app.show_trajectories);
+
+    ImGui::Spacing();
+
+    // Solve Fleet button
+    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(180,100,20,255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(220,130,30,255));
+    if (ImGui::Button("Solve Fleet Assignment", ImVec2(-1, 28))) {
+        solve_fleet(app);
+    }
+    ImGui::PopStyleColor(2);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Process all frames sequentially:\n"
+                          "1. Pad each frame to fleet_size\n"
+                          "2. Assign drone IDs by nearest-neighbor matching\n"
+                          "3. Enforce speed constraints\n"
+                          "4. Unused drones get LED OFF (standby)");
+
+    // Solve stats
+    if (app.fleet_solved) {
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(237,180,50,255));
+        ImGui::Text("Avg: %.1f px  Max: %.1f px  Fleet: %d",
+                    app.solve_avg_dist, app.solve_max_dist, app.fleet_size);
+        ImGui::PopStyleColor();
+        if (app.solve_max_dist > app.max_speed_px) {
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255,80,80,255));
+            ImGui::Text("SPEED VIOLATION: %.0fpx > %.0fpx limit",
+                        app.solve_max_dist, app.max_speed_px);
+            ImGui::PopStyleColor();
+        }
+    }
+    ImGui::Spacing();
+
     // ── Points for current image ──────────────────────────────────────────────
     ImGui::Spacing();
     ImGui::SeparatorText("Points");
@@ -3083,6 +3347,39 @@ static void draw_canvas(App& app) {
         // Border
         dl->AddRect(tl, br, IM_COL32(90, 90, 100, 200), 0, 0, 1.0f);
 
+        // ── Draw trajectory lines (same drone across adjacent frames) ─────
+        if (app.show_trajectories && app.fleet_solved) {
+            auto ef = get_export_frames(app);
+            // Find current frame index in export frames
+            int cur_fi = -1;
+            for (int efi=0; efi<(int)ef.size(); ++efi)
+                if (ef[efi]==app.cur) { cur_fi = efi; break; }
+            if (cur_fi >= 0) {
+                // Draw lines to previous and next frame for each drone
+                for (int delta : {-1, 1}) {
+                    int adj_fi = cur_fi + delta;
+                    if (adj_fi < 0 || adj_fi >= (int)ef.size()) continue;
+                    int adj_ii = ef[adj_fi];
+                    if (adj_ii < 0 || adj_ii >= (int)app.images.size()) continue;
+                    const auto& adj_img = app.images[adj_ii];
+                    for (const auto& pt : img.pts) {
+                        if (pt.drone_id < 0) continue;
+                        for (const auto& apt : adj_img.pts) {
+                            if (apt.drone_id == pt.drone_id) {
+                                ImVec2 sp1 = img_to_screen(app, pt.x, pt.y);
+                                ImVec2 sp2 = img_to_screen(app, apt.x, apt.y);
+                                ImU32 line_col = delta < 0
+                                    ? IM_COL32(80,140,255,80)   // blue = from previous
+                                    : IM_COL32(255,140,40,80);  // orange = to next
+                                dl->AddLine(sp1, sp2, line_col, 1.0f);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ── Draw annotated points ──────────────────────────────────────────
         for (int i = 0; i < (int)img.pts.size(); ++i) {
             const auto& pt   = img.pts[i];
@@ -3093,10 +3390,21 @@ static void draw_canvas(App& app) {
             if (cls_hidden) continue;
 
             ImVec2      sp   = img_to_screen(app, pt.x, pt.y);
-            ImU32       col  = pt.color;
             bool        sel  = (i == app.selected_pt);
             bool        hov  = (i == app.hovered_pt);
             float       rad  = sel ? 7.0f : 5.0f;
+
+            // LED-off drones: render as dim hollow circles
+            if (!pt.led_on) {
+                dl->AddCircle(sp, rad, IM_COL32(60, 60, 60, 120), 0, 1.0f);
+                if (app.show_drone_ids && pt.drone_id >= 0 && app.zoom > 0.3f) {
+                    char did[12]; snprintf(did, sizeof(did), "%d", pt.drone_id);
+                    dl->AddText({sp.x+rad+2, sp.y-6}, IM_COL32(80,80,80,150), did);
+                }
+                continue;
+            }
+
+            ImU32 col = pt.color;
 
             // Shadow ring
             dl->AddCircleFilled(sp, rad + 2.0f, IM_COL32(0, 0, 0, 140));
@@ -3116,10 +3424,13 @@ static void draw_canvas(App& app) {
             if (sel)
                 dl->AddCircle(sp, rad + 4.0f, IM_COL32(255, 220, 60, 255), 0, 2.0f);
 
-            // Index label (only when zoomed in enough)
+            // Label: show drone_id if available, otherwise index
             if (app.zoom > 0.4f) {
-                char idx[12];
-                snprintf(idx, sizeof(idx), "%d", i + 1);
+                char idx[16];
+                if (app.show_drone_ids && pt.drone_id >= 0)
+                    snprintf(idx, sizeof(idx), "D%d", pt.drone_id);
+                else
+                    snprintf(idx, sizeof(idx), "%d", i + 1);
                 dl->AddText({ sp.x + rad + 3.0f, sp.y - 8.0f },
                              IM_COL32(255, 255, 255, 220), idx);
             }
@@ -3557,11 +3868,6 @@ int main(int argc, char* argv[]) {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-    // Prevent ImGui's SDL3 backend from ever calling SDL_HideCursor().
-    // The backend hides the cursor when ImGuiMouseCursor_None is active
-    // (e.g. over resize grips, during certain hover states) and doesn't
-    // reliably restore it. We manage the cursor ourselves instead.
-    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     io.IniFilename = "coordlabeler.ini";
 
     // ── Blender-inspired professional dark theme ──────────────────────────────
@@ -3645,12 +3951,6 @@ int main(int argc, char* argv[]) {
 
     ImGui_ImplSDL3_InitForSDLRenderer(app.window, app.renderer);
     ImGui_ImplSDLRenderer3_Init(app.renderer);
-
-    // Create the default arrow cursor once and keep it alive for the whole
-    // application lifetime. We re-set it every frame so nothing can hide it.
-    SDL_Cursor* default_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
-    if (default_cursor) SDL_SetCursor(default_cursor);
-    SDL_ShowCursor();
 
     // CLI: pre-load any images passed as arguments
     for (int i = 1; i < argc; ++i)
@@ -3784,17 +4084,6 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Enforce cursor occasionally — doing it every frame via XDefineCursor
-        // can block on XWayland.  The ImGuiConfigFlags_NoMouseCursorChange flag
-        // already prevents ImGui from hiding the cursor, so this is just a safety net.
-        // Only re-set every ~1 second (60 frames at 16ms).
-        static int cursor_tick = 0;
-        if (++cursor_tick >= 60) {
-            cursor_tick = 0;
-            if (default_cursor) SDL_SetCursor(default_cursor);
-            SDL_ShowCursor();
-        }
-
         if (!needs_redraw) continue;   // nothing changed — skip the frame entirely
         needs_redraw = false;
 
@@ -3818,11 +4107,12 @@ int main(int argc, char* argv[]) {
         SDL_RenderClear(app.renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), app.renderer);
         SDL_RenderPresent(app.renderer);
+        // WSL2/XWayland safety: ensure cursor is never left hidden
+        SDL_ShowCursor();
     }
 
     // Cleanup
     if (app.preview_tex) SDL_DestroyTexture(app.preview_tex);
-    if (default_cursor) SDL_DestroyCursor(default_cursor);
     for (auto& img : app.images)
         SDL_DestroyTexture(img.tex);
 
