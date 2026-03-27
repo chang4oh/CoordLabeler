@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <iomanip>
 #include <map>
 #include <cmath>
 #include <cstring>
@@ -209,14 +210,18 @@ struct App {
     std::string import_root;
 
     // ── Fleet Management (Drone Light Show Constraints) ──────────────────────
-    // fleet_size IS the drone count — same as dist_perimeter_n
     float max_speed_px    = 50.0f;  // max movement per frame in image-pixels
     float min_separation  = 6.0f;   // minimum distance between drones in pixels
-    bool  show_drone_ids  = false;  // show drone ID labels on canvas
-    bool  show_trajectories = false; // show lines connecting same drone across frames
-    bool  fleet_solved    = false;  // true after Process All Frames has run
-    float solve_max_dist  = 0.0f;   // stats from last solve
+    bool  show_drone_ids  = false;
+    bool  show_trajectories = false;
+    bool  fleet_solved    = false;
+    float solve_max_dist  = 0.0f;
     float solve_avg_dist  = 0.0f;
+
+    // ── 3D Mapping (2D pixels → real-world coordinates) ──────────────────────
+    float show_width_m    = 100.0f;  // physical width of the show in meters
+    float show_altitude_m = 50.0f;   // altitude above ground in meters
+    // Derived: meters_per_pixel = show_width_m / image_width
 
 
 
@@ -640,6 +645,49 @@ static void export_csv(App& app) {
 // Forward declaration — defined after video export helpers
 static std::vector<int> get_export_frames(const App& app);
 
+// ── Waypoint Export (for drone controllers) ──────────────────────────────────
+// Exports per-drone flight paths with physical coordinates and timestamps.
+// Format: drone_id,frame,time_s,x_m,y_m,z_m,led_on,r,g,b
+static void export_waypoints(App& app) {
+    std::string dir = (app.export_dir[0] != '\0') ? app.export_dir : app.base_path;
+    std::string path = (fs::path(dir) / (std::string(app.export_stem) + "_waypoints.csv")).string();
+
+    auto frames = get_export_frames(app);
+    if (frames.empty()) { app.pipeline_log = "No frames to export"; return; }
+
+    // Compute scale
+    float img_w = frames[0] < (int)app.images.size() ? (float)app.images[frames[0]].w : 1.f;
+    float mpp = app.show_width_m / std::max(img_w, 1.f); // meters per pixel
+    float fps = app.export_fps;
+
+    std::ofstream f(path, std::ios::trunc);
+    if (!f) { app.pipeline_log = "Cannot write: " + path; return; }
+
+    f << "drone_id,frame,time_s,x_m,y_m,z_m,led_on,r,g,b\n";
+    int total = 0;
+    for (int fi = 0; fi < (int)frames.size(); ++fi) {
+        int ii = frames[fi];
+        if (ii < 0 || ii >= (int)app.images.size()) continue;
+        const auto& img = app.images[ii];
+        float t = (float)fi / fps;
+        for (const auto& pt : img.pts) {
+            uint8_t r=(pt.color>>0)&0xFF, g=(pt.color>>8)&0xFF, b=(pt.color>>16)&0xFF;
+            // Map pixel coords to meters: x → right, y → up (inverted from screen)
+            float x_m = pt.x * mpp;
+            float y_m = (img.h - pt.y) * mpp; // flip Y for real-world (up = positive)
+            f << pt.drone_id << ',' << fi << ','
+              << std::fixed << std::setprecision(3) << t << ','
+              << std::setprecision(4) << x_m << ',' << y_m << ','
+              << app.show_altitude_m << ','
+              << (pt.led_on ? 1 : 0) << ','
+              << (int)r << ',' << (int)g << ',' << (int)b << '\n';
+            ++total;
+        }
+    }
+    app.pipeline_log = "Saved: " + path + " (" + std::to_string(total) + " waypoints)";
+    SDL_Log("Exported waypoints → %s", path.c_str());
+}
+
 
 // ── CSV import: load points for one image from the CSV (if it exists) ─────────
 
@@ -980,46 +1028,6 @@ static std::vector<std::pair<float,float>> detect_corners(const ImageEntry& img,
     return result;
 }
 
-// ── Local patch tracking ────────────────────────────────────────────────────
-// For a single point at (px,py) in image A, find the best matching position
-// in image B within a search radius. Uses sum-of-absolute-differences (SAD)
-// on a small patch around the point.
-static std::pair<float,float> track_point(const ImageEntry& imgA, const ImageEntry& imgB,
-                                            float px, float py, float search_radius)
-{
-    if (imgA.pixels.empty() || imgB.pixels.empty()) return {px, py};
-    if (imgA.w != imgB.w || imgA.h != imgB.h) return {px, py};
-    int w = imgA.w, h = imgA.h;
-    const uint8_t* a = imgA.pixels.data();
-    const uint8_t* b = imgB.pixels.data();
-    int cx = std::clamp((int)roundf(px), 0, w-1);
-    int cy = std::clamp((int)roundf(py), 0, h-1);
-
-    int patch = 4; // 9x9 patch
-    int sr = (int)ceilf(search_radius);
-
-    float best_sad = 1e12f;
-    int best_x = cx, best_y = cy;
-
-    for (int sy = std::max(patch, cy-sr); sy <= std::min(h-1-patch, cy+sr); ++sy) {
-        for (int sx = std::max(patch, cx-sr); sx <= std::min(w-1-patch, cx+sr); ++sx) {
-            float sad = 0.f;
-            for (int dy = -patch; dy <= patch; dy += 2) {
-                for (int dx = -patch; dx <= patch; dx += 2) {
-                    int ia = ((cy+dy)*w + (cx+dx))*4;
-                    int ib = ((sy+dy)*w + (sx+dx))*4;
-                    sad += fabsf((float)a[ia] - b[ib])
-                         + fabsf((float)a[ia+1] - b[ib+1])
-                         + fabsf((float)a[ia+2] - b[ib+2]);
-                }
-            }
-            if (sad < best_sad) { best_sad = sad; best_x = sx; best_y = sy; }
-        }
-    }
-
-    return {(float)best_x, (float)best_y};
-}
-
 // Check if a pixel is "content" (not background — not white, not transparent)
 static bool is_content_pixel(const ImageEntry& img, int x, int y,
                               float bg_thresh = 230.f)
@@ -1101,7 +1109,57 @@ static void place_standby_perimeter(std::vector<AnnotPoint>& pts, int need,
     }
 }
 
-// ── Solve Fleet: Unified Pipeline ───────────────────────────────────────────
+// ── Solve Fleet: Stability-First Approach ───────────────────────────────────
+// Philosophy: DON'T MOVE UNLESS YOU HAVE TO.
+//
+// Real drone shows work this way: drones hold position. They only move when
+// the formation changes. On a character like Ghastly whose body barely moves
+// frame-to-frame, the drones should be LOCKED in place.
+//
+// Algorithm:
+//   1. Auto-place frame 0 → reference formation
+//   2. For each subsequent frame:
+//      a. Copy ALL drone positions from previous frame (start identical)
+//      b. Compute global translation (center-of-mass shift of content)
+//      c. Apply global shift to all drones as a rigid body
+//      d. For each active drone: is there content at my position? YES → STAY. NO:
+//         - Search in expanding circle for nearest content pixel → slide there
+//         - If no content within max_speed → go standby (dark)
+//      e. For uncovered corners: activate nearest standby drone
+//      f. Enforce minimum separation
+//
+// NO local patch matching. NO SAD. NO random wandering.
+// Drones are spatially locked unless the content boundary moves past them.
+
+// Slide a drone to the nearest content pixel within a search radius.
+// Returns true if content was found, false if drone should go standby.
+static bool slide_to_nearest_content(const ImageEntry& img, float& px, float& py,
+                                       float max_radius, float bg_thresh)
+{
+    // Already on content?
+    if (is_content_pixel(img, (int)roundf(px), (int)roundf(py), bg_thresh))
+        return true;
+
+    // Search in expanding rings
+    for (int r = 1; r <= (int)ceilf(max_radius); ++r) {
+        float best_d = 1e9f;
+        float best_x = px, best_y = py;
+        bool found = false;
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (std::abs(dx) != r && std::abs(dy) != r) continue; // only ring edge
+                int nx = (int)roundf(px) + dx;
+                int ny = (int)roundf(py) + dy;
+                if (!is_content_pixel(img, nx, ny, bg_thresh)) continue;
+                float d = sqrtf((float)(dx*dx + dy*dy));
+                if (d < best_d) { best_d = d; best_x = (float)nx; best_y = (float)ny; found = true; }
+            }
+        }
+        if (found) { px = best_x; py = best_y; return true; }
+    }
+    return false; // no content within radius → standby
+}
+
 static void solve_fleet(App& app) {
     auto frames = get_export_frames(app);
     if (frames.empty()) { app.pipeline_log = "No frames to solve"; return; }
@@ -1110,7 +1168,7 @@ static void solve_fleet(App& app) {
     float max_spd = app.max_speed_px;
     float min_sep = app.min_separation;
 
-    // Step 0: Auto-place frame 0 if empty
+    // ── Step 0: Auto-place frame 0 if empty ─────────────────────────────────
     {
         auto& f0 = app.images[frames[0]];
         if (f0.pts.empty()) {
@@ -1118,30 +1176,29 @@ static void solve_fleet(App& app) {
             auto_place_drones_for(app, frames[0]);
         }
         if (f0.pts.empty()) {
-            app.pipeline_log = "Frame 0 has no content to annotate";
-            return;
+            app.pipeline_log = "Frame 0 has no content"; return;
         }
     }
 
-    // Step 1: Detect corners on all frames
+    // ── Step 1: Detect corners on all frames ────────────────────────────────
     std::vector<std::vector<std::pair<float,float>>> all_corners(frames.size());
     for (int fi = 0; fi < (int)frames.size(); ++fi)
         all_corners[fi] = detect_corners(app.images[frames[fi]], std::min(N/4, 40));
 
-    // Step 2: Center of mass for all frames (global translation tracking)
+    // ── Step 2: Center of mass for all frames ───────────────────────────────
     std::vector<std::pair<float,float>> all_com(frames.size());
     for (int fi = 0; fi < (int)frames.size(); ++fi)
         all_com[fi] = content_center_of_mass(app.images[frames[fi]], app.bg_white_thresh);
 
-    // Step 3: Ensure corners on frame 0 have drones
+    // ── Step 3: Inject corner drones on frame 0 ─────────────────────────────
     {
         auto& f0 = app.images[frames[0]];
         for (auto& [cx,cy] : all_corners[0]) {
             bool near = false;
             for (auto& pt : f0.pts) {
                 if (!pt.led_on) continue;
-                float dx2 = pt.x-cx, dy2 = pt.y-cy;
-                if (sqrtf(dx2*dx2+dy2*dy2) < 12.f) { near=true; break; }
+                float dx = pt.x-cx, dy = pt.y-cy;
+                if (sqrtf(dx*dx+dy*dy) < 12.f) { near=true; break; }
             }
             if (!near && (int)f0.pts.size() < N) {
                 AnnotPoint cp; cp.x=cx; cp.y=cy;
@@ -1152,7 +1209,7 @@ static void solve_fleet(App& app) {
         resample_point_colors(f0);
     }
 
-    // Step 4: Pad frame 0 to N with perimeter standby drones
+    // ── Step 4: Pad frame 0 with perimeter standby ──────────────────────────
     {
         auto& f0 = app.images[frames[0]];
         while ((int)f0.pts.size() > N) f0.pts.pop_back();
@@ -1162,103 +1219,109 @@ static void solve_fleet(App& app) {
             f0.pts[i].drone_id = i;
     }
 
-    // Step 5: Propagate through all frames
+    // ── Step 5: Propagate through all frames ────────────────────────────────
     float total_dist = 0.f, max_dist = 0.f;
-    int total_moves = 0, total_standby = 0;
+    int total_moves = 0, total_standby = 0, total_activated = 0;
 
     for (int fi = 1; fi < (int)frames.size(); ++fi) {
         const auto& prev_img = app.images[frames[fi-1]];
         auto& curr_img = app.images[frames[fi]];
-        curr_img.pts = prev_img.pts; // start with copy
 
-        // Global translation: center-of-mass shift
-        float global_dx = all_com[fi].first  - all_com[fi-1].first;
-        float global_dy = all_com[fi].second - all_com[fi-1].second;
-        bool has_shift = (fabsf(global_dx) > 2.f || fabsf(global_dy) > 2.f);
-        float gd = sqrtf(global_dx*global_dx + global_dy*global_dy);
-        if (gd > max_spd) { float r = max_spd/gd; global_dx*=r; global_dy*=r; }
+        // Start with EXACT copy of previous frame
+        curr_img.pts = prev_img.pts;
 
-        // Per-drone tracking
-        for (int di = 0; di < (int)curr_img.pts.size(); ++di) {
-            auto& drone = curr_img.pts[di];
-            if (!drone.led_on) {
-                if (has_shift) {
-                    drone.x += global_dx; drone.y += global_dy;
-                    drone.x = std::clamp(drone.x, 2.f, (float)(curr_img.w-3));
-                    drone.y = std::clamp(drone.y, 2.f, (float)(curr_img.h-3));
-                }
-                continue;
-            }
-            float base_x = drone.x + (has_shift ? global_dx : 0.f);
-            float base_y = drone.y + (has_shift ? global_dy : 0.f);
-            base_x = std::clamp(base_x, 2.f, (float)(curr_img.w-3));
-            base_y = std::clamp(base_y, 2.f, (float)(curr_img.h-3));
-            float local_search = std::min(max_spd * 0.3f, 15.f);
-            auto [nx, ny] = track_point(prev_img, curr_img, base_x, base_y, local_search);
-            bool on_content = is_content_pixel(curr_img, (int)roundf(nx), (int)roundf(ny), app.bg_white_thresh);
-            if (!on_content) {
-                on_content = is_content_pixel(curr_img, (int)roundf(base_x), (int)roundf(base_y), app.bg_white_thresh);
-                if (on_content) { nx = base_x; ny = base_y; }
-            }
-            if (!on_content) {
-                drone.led_on = false; drone.color = IM_COL32(0,0,0,0);
-                ++total_standby; continue;
-            }
-            float dx2 = nx - drone.x, dy2 = ny - drone.y;
-            float d2 = sqrtf(dx2*dx2 + dy2*dy2);
-            if (d2 > max_spd) { float r=max_spd/d2; nx=drone.x+dx2*r; ny=drone.y+dy2*r; d2=max_spd; }
-            if (d2 > 0.8f) {
-                drone.x = nx; drone.y = ny;
-                total_dist += d2; if (d2 > max_dist) max_dist = d2; ++total_moves;
+        // Global translation
+        float gdx = all_com[fi].first  - all_com[fi-1].first;
+        float gdy = all_com[fi].second - all_com[fi-1].second;
+        float gd = sqrtf(gdx*gdx + gdy*gdy);
+        bool has_shift = (gd > 1.5f); // only apply if meaningful
+        if (gd > max_spd) { float r = max_spd/gd; gdx*=r; gdy*=r; }
+
+        // Apply global shift to ALL drones (rigid body motion)
+        if (has_shift) {
+            for (auto& d : curr_img.pts) {
+                d.x += gdx; d.y += gdy;
+                d.x = std::clamp(d.x, 1.f, (float)(curr_img.w-2));
+                d.y = std::clamp(d.y, 1.f, (float)(curr_img.h-2));
             }
         }
 
-        // Look-ahead: pre-position standby drones toward future needs
-        int la_fi = std::min(fi + 1, (int)frames.size() - 1);
-        for (auto& [cx,cy] : all_corners[la_fi]) {
-            bool covered = false;
-            for (auto& d2 : curr_img.pts) { if (!d2.led_on) continue;
-                float ddx=d2.x-cx, ddy=d2.y-cy;
-                if (sqrtf(ddx*ddx+ddy*ddy)<15.f) { covered=true; break; } }
-            if (covered) continue;
-            float best_d3=1e9f; int best_i=-1;
-            for (int di2=0;di2<(int)curr_img.pts.size();++di2) {
-                if (curr_img.pts[di2].led_on) continue;
-                float ddx=curr_img.pts[di2].x-cx, ddy=curr_img.pts[di2].y-cy;
-                float dd=sqrtf(ddx*ddx+ddy*ddy);
-                if (dd<best_d3){best_d3=dd;best_i=di2;}
-            }
-            if (best_i>=0) { auto& sd=curr_img.pts[best_i];
-                float ddx=cx-sd.x, ddy=cy-sd.y, dd=sqrtf(ddx*ddx+ddy*ddy);
-                if (dd<=max_spd){sd.x=cx;sd.y=cy;} else {float r=max_spd/dd;sd.x+=ddx*r;sd.y+=ddy*r;}
+        // For each active drone: check if still on content
+        for (auto& drone : curr_img.pts) {
+            if (!drone.led_on) continue;
+
+            float orig_x = drone.x, orig_y = drone.y;
+            bool ok = slide_to_nearest_content(curr_img, drone.x, drone.y,
+                                                 max_spd * 0.5f, app.bg_white_thresh);
+            if (!ok) {
+                // Content gone, no nearby content → standby
+                drone.led_on = false;
+                drone.color = IM_COL32(0,0,0,0);
+                ++total_standby;
+            } else {
+                float dx = drone.x - orig_x, dy = drone.y - orig_y;
+                float d = sqrtf(dx*dx + dy*dy);
+                if (d > 0.5f) { total_dist += d; ++total_moves; }
+                if (d > max_dist) max_dist = d;
             }
         }
 
-        // Activate standby drones for current frame uncovered corners
+        // Activate standby drones for uncovered corners on THIS frame
         for (auto& [cx,cy] : all_corners[fi]) {
-            if (!is_content_pixel(curr_img,(int)cx,(int)cy,app.bg_white_thresh)) continue;
-            bool covered=false;
-            for (auto& d2:curr_img.pts) { if (!d2.led_on) continue;
-                float ddx=d2.x-cx,ddy=d2.y-cy;
-                if (sqrtf(ddx*ddx+ddy*ddy)<12.f){covered=true;break;} }
-            if (covered) continue;
-            float best_d3=1e9f; int best_i=-1;
-            for (int di2=0;di2<(int)curr_img.pts.size();++di2) {
-                if (curr_img.pts[di2].led_on) continue;
-                float ddx=curr_img.pts[di2].x-cx,ddy=curr_img.pts[di2].y-cy;
-                float dd=sqrtf(ddx*ddx+ddy*ddy);
-                if (dd<best_d3){best_d3=dd;best_i=di2;}
+            if (!is_content_pixel(curr_img, (int)cx, (int)cy, app.bg_white_thresh))
+                continue;
+            bool covered = false;
+            for (auto& d : curr_img.pts) {
+                if (!d.led_on) continue;
+                float dx = d.x-cx, dy = d.y-cy;
+                if (sqrtf(dx*dx+dy*dy) < 14.f) { covered=true; break; }
             }
-            if (best_i>=0 && best_d3<=max_spd*2.f) { auto& sd=curr_img.pts[best_i];
-                float ddx=cx-sd.x,ddy=cy-sd.y,dd=sqrtf(ddx*ddx+ddy*ddy);
-                if (dd<=max_spd){sd.x=cx;sd.y=cy;sd.led_on=true;}
-                else {float r=max_spd/dd;sd.x+=ddx*r;sd.y+=ddy*r;}
+            if (covered) continue;
+
+            // Find closest standby drone
+            float best = 1e9f; int best_i = -1;
+            for (int i = 0; i < (int)curr_img.pts.size(); ++i) {
+                if (curr_img.pts[i].led_on) continue;
+                float dx = curr_img.pts[i].x - cx, dy = curr_img.pts[i].y - cy;
+                float d = sqrtf(dx*dx+dy*dy);
+                if (d < best) { best=d; best_i=i; }
+            }
+            if (best_i >= 0) {
+                auto& sd = curr_img.pts[best_i];
+                float dx = cx-sd.x, dy = cy-sd.y, dd = sqrtf(dx*dx+dy*dy);
+                if (dd <= max_spd) { sd.x=cx; sd.y=cy; sd.led_on=true; ++total_activated; }
+                else { float r=max_spd/dd; sd.x+=dx*r; sd.y+=dy*r; } // move toward, stay dark
+            }
+        }
+
+        // Pre-position standby toward NEXT frame's needs
+        if (fi + 1 < (int)frames.size()) {
+            for (auto& [cx,cy] : all_corners[fi+1]) {
+                bool covered = false;
+                for (auto& d : curr_img.pts) {
+                    if (!d.led_on) continue;
+                    float dx=d.x-cx,dy=d.y-cy;
+                    if (sqrtf(dx*dx+dy*dy)<15.f) {covered=true;break;}
+                }
+                if (covered) continue;
+                float best=1e9f; int best_i=-1;
+                for (int i=0;i<(int)curr_img.pts.size();++i) {
+                    if (curr_img.pts[i].led_on) continue;
+                    float dx=curr_img.pts[i].x-cx,dy=curr_img.pts[i].y-cy;
+                    float d=sqrtf(dx*dx+dy*dy);
+                    if (d<best){best=d;best_i=i;}
+                }
+                if (best_i>=0) {
+                    auto& sd=curr_img.pts[best_i];
+                    float dx=cx-sd.x,dy=cy-sd.y,dd=sqrtf(dx*dx+dy*dy);
+                    if (dd>1.f) { float r=std::min(max_spd/dd,1.f); sd.x+=dx*r; sd.y+=dy*r; }
+                }
             }
         }
 
         enforce_min_separation(curr_img.pts, min_sep);
         resample_point_colors(curr_img);
-        for (auto& d2 : curr_img.pts) if (!d2.led_on) d2.color = IM_COL32(0,0,0,0);
+        for (auto& d : curr_img.pts) if (!d.led_on) d.color = IM_COL32(0,0,0,0);
         app.export_progress = (float)fi / (float)frames.size();
     }
 
@@ -1266,9 +1329,13 @@ static void solve_fleet(App& app) {
     app.solve_max_dist = max_dist;
     app.solve_avg_dist = total_moves > 0 ? total_dist / total_moves : 0.f;
     app.fleet_solved = true;
-    char log[300];
-    snprintf(log, sizeof(log), "Fleet solved: %d frames, %d drones\nAvg: %.1fpx  Max: %.1fpx  Standby: %d",
-             (int)frames.size(), N, app.solve_avg_dist, app.solve_max_dist, total_standby);
+    char log[400];
+    snprintf(log, sizeof(log),
+        "Fleet solved: %d frames, %d drones\n"
+        "Avg: %.1fpx  Max: %.1fpx\n"
+        "Standby: %d  Activated: %d",
+        (int)frames.size(), N, app.solve_avg_dist, app.solve_max_dist,
+        total_standby, total_activated);
     app.pipeline_log = log; SDL_Log("%s", log);
 }
 
@@ -2396,6 +2463,32 @@ static void draw_panel_animation(App& app) {
         }
     }
     ImGui::PopStyleColor(2);
+
+    // ── 3D Mapping ────────────────────────────────────────────────────────────
+    ImGui::Spacing();
+    ImGui::SeparatorText("3D Mapping");
+    ImGui::Text("Show width"); ImGui::SameLine(90);
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##showw", &app.show_width_m, 10.f, 500.f, "%.0f m");
+    ImGui::Text("Altitude"); ImGui::SameLine(90);
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##alt", &app.show_altitude_m, 10.f, 200.f, "%.0f m");
+    {
+        float img_w = (app.cur>=0 && !app.images.empty()) ? (float)app.images[app.cur].w : 800.f;
+        float mpp = app.show_width_m / std::max(img_w, 1.f);
+        float real_spd = app.max_speed_px * mpp * app.export_fps; // m/s
+        ImGui::TextDisabled("%.2f m/px  |  Max speed: %.1f m/s", mpp, real_spd);
+    }
+
+    // Export Waypoints button
+    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(140,80,20,255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(180,100,30,255));
+    if (ImGui::Button("Export Waypoints (.csv)", ImVec2(-1, 0)))
+        export_waypoints(app);
+    ImGui::PopStyleColor(2);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Per-drone flight path with 3D coordinates:\n"
+                          "drone_id, frame, time_s, x_m, y_m, z_m, led_on, r,g,b");
 
     // Status
     if (!app.pipeline_log.empty()) {
