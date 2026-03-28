@@ -812,280 +812,162 @@ static void apply_csv_to_images(App& app, const std::string& csv_path) {
     SDL_Log("Loaded CSV '%s': %d point(s) matched to loaded images", csv_path.c_str(), total);
 }
 
-// ── Drone color resolution ─────────────────────────────────────────────────
-// Dark/black pixels resolve to nearest non-dark non-bg colored neighbor.
-// Ensures drones placed on cartoon outlines show the hue they outline,
-// visible against a dark sky.
-static ImU32 drone_color(const ImageEntry& img, int px, int py) {
-    const uint8_t* raw = img.pixels.data();
-    int i = (py * img.w + px) * 4;
-    uint8_t r = raw[i], g = raw[i+1], b = raw[i+2];
-    bool is_dark = (r < 80 && g < 80 && b < 80);
-    bool is_bg   = (r > 230 && g > 230 && b > 230) || raw[i+3] < 10;
-    if (!is_dark && !is_bg) return IM_COL32(r, g, b, 255);
-    for (int rad = 1; rad <= 24; ++rad)
-        for (int dy = -rad; dy <= rad; ++dy)
-            for (int dx = -rad; dx <= rad; ++dx) {
-                if (std::abs(dx) != rad && std::abs(dy) != rad) continue;
-                int nx = px+dx, ny = py+dy;
-                if (nx<0||ny<0||nx>=img.w||ny>=img.h) continue;
-                int ni = (ny*img.w+nx)*4;
-                uint8_t nr=raw[ni],ng=raw[ni+1],nb=raw[ni+2];
-                if (raw[ni+3]<10) continue;
-                if (nr>230&&ng>230&&nb>230) continue;
-                if (nr<80 &&ng<80 &&nb<80)  continue;
-                return IM_COL32(nr,ng,nb,255);
-            }
-    return IM_COL32(r,g,b,255);
+// ── Contour-Based Drone Placement Engine ────────────────────────────────────
+// Architecture: DETERMINISTIC CONTOUR SAMPLING + TRACKING/HOPPING ASSIGNMENT
+//
+// From Au (2025): pixels ≠ drones. Two motion primitives:
+//   - Pixel trajectory tracking: drone moves with LED on (smooth motion)
+//   - Pixel hopping: drone A goes dark, drone B lights up (instant jump)
+// From Park & Au (2024): safety buffer (hard) + wind buffer (soft)
+//
+// Pipeline: contour extraction → arc-length sampling → tracking/hopping
+//           classification → greedy assignment → hidden drone routing
+
+// Forward declaration
+static void contour_place_drones(App& app, int img_idx);
+
+// Check if pixel is content (non-background)
+static bool is_content_px(const uint8_t* raw, int w, int h, int x, int y, float bg_thresh) {
+    if (x<0||y<0||x>=w||y>=h) return false;
+    int i = (y*w+x)*4;
+    if (raw[i+3] < 20) return false;
+    return !(raw[i] > bg_thresh && raw[i+1] > bg_thresh && raw[i+2] > bg_thresh);
 }
 
-// ── Smart mode analysis ───────────────────────────────────────────────────────
-// Derives optimal Poisson disk parameters from drone-show-relevant image metrics.
-// Only criteria that affect how well a drone show reads at night are used.
-//
-//   outline_pct    — fraction of edge pixels that are dark outlines.
-//                    High → boost outline weight so outline pixels win sampling.
-//   hue_count      — distinct hue regions. High → be more sensitive to edges,
-//                    consider infill when many color zones exist.
-//   perim_density  — perimeter / sqrt(content): jaggedness.
-//                    High → tighter Poisson spacing (spiky shapes need denser coverage).
-//   avg_grad       — mean gradient strength: art crispness.
-//                    Low (blurry) → lower gradient threshold to catch soft edges.
-static void run_smart_analysis(App& app, int img_idx) {
-    if (img_idx < 0 || img_idx >= (int)app.images.size()) return;
-    const auto& img = app.images[img_idx];
-    if (img.pixels.empty()) return;
-
-    const int w = img.w, h = img.h;
-    const uint8_t* raw = img.pixels.data();
-    float bg_wt = app.bg_white_thresh;
-
-    auto is_bg_px = [&](int x, int y) -> bool {
-        if (x<0||y<0||x>=w||y>=h) return true;
-        int i=(y*w+x)*4;
-        return raw[i+3]<10||(raw[i]>bg_wt&&raw[i+1]>bg_wt&&raw[i+2]>bg_wt);
-    };
-    static const int DX4[]={1,-1,0,0}, DY4[]={0,0,1,-1};
-
-    long long content_px=0, edge_px=0, dark_edge_px=0;
-    float sum_grad=0.0f;
-    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-        if (is_bg_px(x,y)) continue;
-        ++content_px;
-        int i=(y*w+x)*4;
-        uint8_t r=raw[i],g=raw[i+1],b=raw[i+2];
-        float max_grad=0.0f; bool tbg=false;
-        for (int d=0;d<4;++d) {
-            int nx=x+DX4[d],ny=y+DY4[d];
-            if (is_bg_px(nx,ny)){tbg=true;max_grad=255.f;continue;}
-            int ni=(ny*w+nx)*4;
-            float dr=(float)r-raw[ni],dg=(float)g-raw[ni+1],db=(float)b-raw[ni+2];
-            float dist=sqrtf(dr*dr+dg*dg+db*db);
-            if(dist>max_grad)max_grad=dist;
-        }
-        bool is_dk=(r<80&&g<80&&b<80);
-        if(tbg||(max_grad>35.0f)){
-            ++edge_px; sum_grad+=max_grad;
-            if(is_dk&&max_grad>18.0f)++dark_edge_px;
-        }
-    }
-
-    // Hue variety — only colorful (saturated) pixels counted
-    std::vector<bool> hue_used(24,false);
-    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-        if (is_bg_px(x,y)) continue;
-        int i=(y*w+x)*4;
-        float rf=raw[i]/255.f,gf=raw[i+1]/255.f,bf=raw[i+2]/255.f;
-        float mx=std::max({rf,gf,bf}),mn=std::min({rf,gf,bf});
-        if(mx-mn<0.12f) continue;
-        float hue=0.0f;
-        if(mx==rf)       hue=60.f*fmodf((gf-bf)/(mx-mn+1e-7f),6.f);
-        else if(mx==gf)  hue=60.f*((bf-rf)/(mx-mn+1e-7f)+2.f);
-        else             hue=60.f*((rf-gf)/(mx-mn+1e-7f)+4.f);
-        if(hue<0.0f)hue+=360.f;
-        hue_used[(int)(hue/360.f*24.f)%24]=true;
-    }
-    int hue_count=0;
-    for (bool b:hue_used) if(b)++hue_count;
-
-    float outline_pct   = edge_px>0 ? (float)dark_edge_px/(float)edge_px : 0.0f;
-    float color_score   = std::min(hue_count,12)/12.0f;
-    float perim_density = content_px>0
-        ? std::min((float)edge_px/sqrtf((float)content_px)/2.2f,1.0f) : 0.0f;
-    float avg_grad      = edge_px>0 ? sum_grad/(float)edge_px : 80.0f;
-    float grad_norm     = std::min(avg_grad/120.0f,1.0f);
-
-    float complexity = std::clamp(
-        0.30f*outline_pct + 0.30f*color_score +
-        0.25f*perim_density + 0.15f*(1.0f-grad_norm),
-        0.0f, 1.0f);
-
-    // Derived parameters optimised for drone show legibility
-    float s_outline_boost = 3.5f + outline_pct * 4.5f;   // 3.5 – 8.0
-    float s_dark_thresh   = 90.0f - color_score * 25.0f; // 65 – 90
-    float s_grad_thresh   = 20.0f + grad_norm * 30.0f;   // 20 – 50
-    float s_poisson       = 0.65f + perim_density*0.25f; // 0.65 – 0.90
-    bool  s_infill        = hue_count >= 5;
-    int   s_fill_pct      = s_infill ? (int)(15.0f+color_score*20.0f) : 0;
-    float ref_area        = (float)(w*h);
-    int   s_N = (int)(100.0f+complexity*400.0f*
-                      std::min(1.0f,sqrtf(ref_area/(512.0f*512.0f))));
-    s_N = std::clamp(s_N, 80, 1200);
-
-    app.last_complexity     = complexity;
-    app.smart_N             = s_N;
-    app.smart_outline_boost = s_outline_boost;
-    app.smart_dark_thresh   = s_dark_thresh;
-    app.smart_grad_thresh   = s_grad_thresh;
-    app.smart_poisson       = s_poisson;
-    app.smart_infill        = s_infill;
-    app.smart_fill_pct      = s_fill_pct;
-    app.smart_outline_pct   = outline_pct;
-    app.smart_hue_count     = hue_count;
-    app.smart_perim_density = perim_density;
-
-    SDL_Log("Smart [%s]: complexity=%.2f outline=%.0f%% hues=%d jagged=%.2f "
-            "N=%d boost=%.1f dthr=%.0f gthr=%.0f pois=%.2f infill=%s %d%%",
-            img.path.filename().string().c_str(), complexity,
-            outline_pct*100, hue_count, perim_density,
-            s_N, s_outline_boost, s_dark_thresh, s_grad_thresh, s_poisson,
-            s_infill?"on":"off", s_fill_pct);
+// Check if pixel is boundary (content with background 4-neighbor)
+static bool is_boundary_px(const uint8_t* raw, int w, int h, int x, int y, float bg_thresh) {
+    if (!is_content_px(raw, w, h, x, y, bg_thresh)) return false;
+    return !is_content_px(raw,w,h,x-1,y,bg_thresh) || !is_content_px(raw,w,h,x+1,y,bg_thresh)
+        || !is_content_px(raw,w,h,x,y-1,bg_thresh) || !is_content_px(raw,w,h,x,y+1,bg_thresh);
 }
 
-// Forward declaration — auto_place_drones_for is defined after the fleet engine
-static void auto_place_drones_for(App& app, int img_idx);
-
-// ── Fleet Assignment Engine ──────────────────────────────────────────────────
-// Architecture: REFERENCE-FRAME TRACKING
-//
-// Instead of independently placing drones on every frame, we:
-//   1. Place drones on frame 0 (the reference formation)
-//   2. For each subsequent frame, TRACK each drone's position by matching
-//      local image content — drones follow the shape, not re-randomize
-//   3. If shape hasn't changed, drones don't move (temporal consistency)
-//   4. Corners always get a drone (critical point locking)
-//   5. Speed violations → drone stays put and goes dark (pre-staging)
-//   6. Minimum separation enforced between all drones
-//   7. New regions get drones from nearby standby (dark) positions
-//
-// This produces the stable, professional drone show behavior where the
-// formation feels "solid" — no flickering, no random reshuffling.
-
-// ── Harris corner detection ─────────────────────────────────────────────────
-static std::vector<std::pair<float,float>> detect_corners(const ImageEntry& img, int max_corners = 40) {
+// Extract ordered contour chain via greedy boundary walk
+static std::vector<std::pair<int,int>> extract_contour_chain(
+    const ImageEntry& img, float bg_thresh, std::vector<uint8_t>& visited)
+{
     int w = img.w, h = img.h;
     const uint8_t* raw = img.pixels.data();
-    if (img.pixels.empty() || w < 8 || h < 8) return {};
+    int sx = -1, sy = -1;
+    for (int y = 1; y < h-1 && sx < 0; ++y)
+        for (int x = 1; x < w-1 && sx < 0; ++x)
+            if (!visited[y*w+x] && is_boundary_px(raw, w, h, x, y, bg_thresh))
+                { sx = x; sy = y; }
+    if (sx < 0) return {};
 
-    // Luminance
-    auto lum = [&](int x, int y) -> float {
-        if (x<0||y<0||x>=w||y>=h) return 0.f;
-        int j = (y*w+x)*4;
-        return 0.299f*raw[j] + 0.587f*raw[j+1] + 0.114f*raw[j+2];
-    };
+    std::vector<std::pair<int,int>> chain;
+    int cx = sx, cy = sy;
+    int pdx = 1, pdy = 0;
+    static const int dx8[] = {1,1,0,-1,-1,-1,0,1};
+    static const int dy8[] = {0,1,1,1,0,-1,-1,-1};
+    while (true) {
+        chain.push_back({cx, cy});
+        visited[cy * w + cx] = 1;
+        int best = -1; float best_s = -1e9f;
+        for (int d = 0; d < 8; ++d) {
+            int nx = cx+dx8[d], ny = cy+dy8[d];
+            if (nx<1||ny<1||nx>=w-1||ny>=h-1) continue;
+            if (visited[ny*w+nx]) continue;
+            if (!is_boundary_px(raw, w, h, nx, ny, bg_thresh)) continue;
+            float dot = (float)(dx8[d]*pdx + dy8[d]*pdy);
+            if (dot > best_s || best < 0) { best_s = dot; best = d; }
+        }
+        if (best < 0) break;
+        pdx = dx8[best]; pdy = dy8[best];
+        cx += pdx; cy += pdy;
+    }
+    return chain;
+}
 
-    // Harris corner response with 3x3 Sobel + 5x5 window
-    std::vector<float> resp(w*h, 0.f);
-    for (int y = 3; y < h-3; ++y) {
-        for (int x = 3; x < w-3; ++x) {
-            float gx = lum(x+1,y) - lum(x-1,y);
-            float gy = lum(x,y+1) - lum(x,y-1);
-            float sxx=0, syy=0, sxy=0;
-            for (int dy=-2; dy<=2; ++dy)
-                for (int dx=-2; dx<=2; ++dx) {
-                    float gx2 = lum(x+dx+1,y+dy) - lum(x+dx-1,y+dy);
-                    float gy2 = lum(x+dx,y+dy+1) - lum(x+dx,y+dy-1);
-                    sxx += gx2*gx2; syy += gy2*gy2; sxy += gx2*gy2;
-                }
-            (void)gx; (void)gy;
-            resp[y*w+x] = sxx*syy - sxy*sxy - 0.04f*(sxx+syy)*(sxx+syy);
+// Extract ALL contours, sorted by length descending
+static std::vector<std::vector<std::pair<int,int>>> extract_all_contours(
+    const ImageEntry& img, float bg_thresh, int min_len = 20)
+{
+    std::vector<uint8_t> visited(img.w * img.h, 0);
+    std::vector<std::vector<std::pair<int,int>>> contours;
+    for (int pass = 0; pass < 50; ++pass) {
+        auto chain = extract_contour_chain(img, bg_thresh, visited);
+        if ((int)chain.size() < min_len) break;
+        contours.push_back(std::move(chain));
+    }
+    std::sort(contours.begin(), contours.end(),
+        [](const auto& a, const auto& b) { return a.size() > b.size(); });
+    return contours;
+}
+
+// Sample N points at fixed arc-length intervals along contour
+static std::vector<std::pair<float,float>> sample_contour(
+    const std::vector<std::pair<int,int>>& chain, int N)
+{
+    if (chain.empty() || N <= 0) return {};
+    std::vector<float> arc(chain.size(), 0.f);
+    for (int i = 1; i < (int)chain.size(); ++i) {
+        float dx = (float)(chain[i].first - chain[i-1].first);
+        float dy = (float)(chain[i].second - chain[i-1].second);
+        arc[i] = arc[i-1] + sqrtf(dx*dx + dy*dy);
+    }
+    float total = arc.back();
+    if (total < 1.f) return {};
+    float spacing = total / (float)N;
+    std::vector<std::pair<float,float>> out;
+    out.reserve(N);
+    int ci = 0;
+    for (int k = 0; k < N; ++k) {
+        float target = (k + 0.5f) * spacing;
+        while (ci+1 < (int)chain.size() && arc[ci+1] < target) ++ci;
+        if (ci+1 < (int)chain.size()) {
+            float seg = arc[ci+1] - arc[ci];
+            float t = (seg > 0.01f) ? (target - arc[ci]) / seg : 0.f;
+            t = std::clamp(t, 0.f, 1.f);
+            out.push_back({chain[ci].first + t*(chain[ci+1].first - chain[ci].first),
+                           chain[ci].second + t*(chain[ci+1].second - chain[ci].second)});
+        } else {
+            out.push_back({(float)chain[ci].first, (float)chain[ci].second});
         }
     }
-
-    float max_r = *std::max_element(resp.begin(), resp.end());
-    float thresh = std::max(max_r * 0.01f, 1.0f);
-
-    struct Corner { float x, y, r; };
-    std::vector<Corner> corners;
-    for (int y = 4; y < h-4; ++y)
-        for (int x = 4; x < w-4; ++x) {
-            float rv = resp[y*w+x];
-            if (rv < thresh) continue;
-            bool is_max = true;
-            for (int dy=-1; dy<=1 && is_max; ++dy)
-                for (int dx=-1; dx<=1 && is_max; ++dx)
-                    if ((dx||dy) && resp[(y+dy)*w+(x+dx)] >= rv)
-                        is_max = false;
-            if (is_max) corners.push_back({(float)x, (float)y, rv});
-        }
-
-    std::sort(corners.begin(), corners.end(),
-        [](const Corner& a, const Corner& b) { return a.r > b.r; });
-    int keep = std::min(max_corners, (int)corners.size());
-    std::vector<std::pair<float,float>> result;
-    for (int i = 0; i < keep; ++i)
-        result.push_back({corners[i].x, corners[i].y});
-    return result;
+    return out;
 }
 
-// Check if a pixel is "content" (not background — not white, not transparent)
-static bool is_content_pixel(const ImageEntry& img, int x, int y,
-                              float bg_thresh = 230.f)
+// Compute inward normal at contour point
+static std::pair<float,float> inward_normal_at(
+    const std::vector<std::pair<int,int>>& chain, int idx,
+    const uint8_t* raw, int w, int h, float bg_thresh)
 {
-    if (x<0||y<0||x>=img.w||y>=img.h) return false;
-    int i = (y*img.w+x)*4;
-    const uint8_t* p = img.pixels.data() + i;
-    if (p[3] < 20) return false;  // transparent
-    if (p[0] > bg_thresh && p[1] > bg_thresh && p[2] > bg_thresh) return false; // white bg
-    return true;
+    int i0 = std::max(0, idx-3), i1 = std::min((int)chain.size()-1, idx+3);
+    float tx = (float)(chain[i1].first - chain[i0].first);
+    float ty = (float)(chain[i1].second - chain[i0].second);
+    float len = sqrtf(tx*tx + ty*ty);
+    if (len < 0.01f) return {0.f, -1.f};
+    tx /= len; ty /= len;
+    float nx1 = -ty, ny1 = tx;
+    int cx = chain[idx].first, cy = chain[idx].second;
+    bool n1_in = is_content_px(raw, w, h, cx+(int)(nx1*3), cy+(int)(ny1*3), bg_thresh);
+    return n1_in ? std::make_pair(nx1, ny1) : std::make_pair(ty, -tx);
 }
 
-// ── Enforce minimum separation between drones ───────────────────────────────
-static void enforce_min_separation(std::vector<AnnotPoint>& pts, float min_dist) {
-    if (min_dist <= 0.f) return;
-    float min_d2 = min_dist * min_dist;
-    // Simple iterative push-apart (3 passes)
-    for (int pass = 0; pass < 3; ++pass) {
+// Enforce minimum separation between active drones
+static void enforce_separation(std::vector<AnnotPoint>& pts, float min_d) {
+    if (min_d <= 0.f) return;
+    float d2 = min_d * min_d;
+    for (int pass = 0; pass < 3; ++pass)
         for (int i = 0; i < (int)pts.size(); ++i) {
             if (!pts[i].led_on) continue;
             for (int j = i+1; j < (int)pts.size(); ++j) {
                 if (!pts[j].led_on) continue;
-                float dx = pts[j].x - pts[i].x;
-                float dy = pts[j].y - pts[i].y;
-                float d2 = dx*dx + dy*dy;
-                if (d2 < min_d2 && d2 > 0.01f) {
-                    float d = sqrtf(d2);
-                    float push = (min_dist - d) * 0.5f;
+                float dx = pts[j].x-pts[i].x, dy = pts[j].y-pts[i].y;
+                float dd = dx*dx+dy*dy;
+                if (dd < d2 && dd > 0.01f) {
+                    float d = sqrtf(dd), push = (min_d-d)*0.5f;
                     float nx = dx/d, ny = dy/d;
-                    pts[i].x -= nx*push;
-                    pts[i].y -= ny*push;
-                    pts[j].x += nx*push;
-                    pts[j].y += ny*push;
+                    pts[i].x -= nx*push; pts[i].y -= ny*push;
+                    pts[j].x += nx*push; pts[j].y += ny*push;
                 }
             }
         }
-    }
 }
 
-// ── Compute center of mass of content pixels ────────────────────────────────
-static std::pair<float,float> content_center_of_mass(const ImageEntry& img, float bg_thresh=230.f) {
-    if (img.pixels.empty()) return {img.w*0.5f, img.h*0.5f};
-    double sx=0, sy=0; int count=0;
-    const uint8_t* raw = img.pixels.data();
-    for (int y = 0; y < img.h; y += 2)
-        for (int x = 0; x < img.w; x += 2) {
-            int i = (y*img.w+x)*4;
-            if (raw[i+3] < 20) continue;
-            if (raw[i]>bg_thresh && raw[i+1]>bg_thresh && raw[i+2]>bg_thresh) continue;
-            sx += x; sy += y; ++count;
-        }
-    return count > 0 ? std::make_pair((float)(sx/count), (float)(sy/count))
-                     : std::make_pair(img.w*0.5f, img.h*0.5f);
-}
-
-// ── Place standby drones around image perimeter (evenly spaced) ─────────────
-static void place_standby_perimeter(std::vector<AnnotPoint>& pts, int need,
-                                      int w, int h, int active_cls)
+// Place standby drones evenly around image perimeter
+static void place_perimeter_standby(std::vector<AnnotPoint>& pts, int need,
+                                      int w, int h, int cls)
 {
     if (need <= 0) return;
     float perim = 2.f*(w + h);
@@ -1100,466 +982,253 @@ static void place_standby_perimeter(std::vector<AnnotPoint>& pts, int need,
         px = std::clamp(px, 3.f, (float)(w-4));
         py = std::clamp(py, 3.f, (float)(h-4));
         AnnotPoint sp;
-        sp.x = px; sp.y = py;
-        sp.class_id = active_cls;
-        sp.led_on = false;
-        sp.color = IM_COL32(0,0,0,0);
-        sp.drone_id = -1;
+        sp.x = px; sp.y = py; sp.class_id = cls;
+        sp.led_on = false; sp.color = IM_COL32(0,0,0,0); sp.drone_id = -1;
         pts.push_back(sp);
     }
 }
 
-// ── Solve Fleet: Stability-First Approach ───────────────────────────────────
-// Philosophy: DON'T MOVE UNLESS YOU HAVE TO.
-//
-// Real drone shows work this way: drones hold position. They only move when
-// the formation changes. On a character like Ghastly whose body barely moves
-// frame-to-frame, the drones should be LOCKED in place.
-//
-// Algorithm:
-//   1. Auto-place frame 0 → reference formation
-//   2. For each subsequent frame:
-//      a. Copy ALL drone positions from previous frame (start identical)
-//      b. Compute global translation (center-of-mass shift of content)
-//      c. Apply global shift to all drones as a rigid body
-//      d. For each active drone: is there content at my position? YES → STAY. NO:
-//         - Search in expanding circle for nearest content pixel → slide there
-//         - If no content within max_speed → go standby (dark)
-//      e. For uncovered corners: activate nearest standby drone
-//      f. Enforce minimum separation
-//
-// NO local patch matching. NO SAD. NO random wandering.
-// Drones are spatially locked unless the content boundary moves past them.
-
-// Slide a drone to the nearest content pixel within a search radius.
-// Returns true if content was found, false if drone should go standby.
-static bool slide_to_nearest_content(const ImageEntry& img, float& px, float& py,
-                                       float max_radius, float bg_thresh)
+// Classify tracking vs hopping between frames (greedy nearest-neighbor)
+static std::vector<int> classify_tracking_hopping(
+    const std::vector<AnnotPoint>& prev,
+    const std::vector<AnnotPoint>& next_pixels, float max_spd)
 {
-    // Already on content?
-    if (is_content_pixel(img, (int)roundf(px), (int)roundf(py), bg_thresh))
-        return true;
-
-    // Search in expanding rings
-    for (int r = 1; r <= (int)ceilf(max_radius); ++r) {
-        float best_d = 1e9f;
-        float best_x = px, best_y = py;
-        bool found = false;
-        for (int dy = -r; dy <= r; ++dy) {
-            for (int dx = -r; dx <= r; ++dx) {
-                if (std::abs(dx) != r && std::abs(dy) != r) continue; // only ring edge
-                int nx = (int)roundf(px) + dx;
-                int ny = (int)roundf(py) + dy;
-                if (!is_content_pixel(img, nx, ny, bg_thresh)) continue;
-                float d = sqrtf((float)(dx*dx + dy*dy));
-                if (d < best_d) { best_d = d; best_x = (float)nx; best_y = (float)ny; found = true; }
-            }
+    int np = (int)prev.size(), nn = (int)next_pixels.size();
+    std::vector<int> tracking(np, -1);
+    std::vector<bool> taken(nn, false);
+    struct Edge { float d; int from, to; };
+    std::vector<Edge> edges;
+    for (int i = 0; i < np; ++i) {
+        if (!prev[i].led_on) continue;
+        for (int j = 0; j < nn; ++j) {
+            float dx = prev[i].x - next_pixels[j].x;
+            float dy = prev[i].y - next_pixels[j].y;
+            float d = sqrtf(dx*dx + dy*dy);
+            if (d <= max_spd) edges.push_back({d, i, j});
         }
-        if (found) { px = best_x; py = best_y; return true; }
     }
-    return false; // no content within radius → standby
+    std::sort(edges.begin(), edges.end(),
+        [](const Edge& a, const Edge& b) { return a.d < b.d; });
+    for (auto& e : edges) {
+        if (tracking[e.from] >= 0 || taken[e.to]) continue;
+        tracking[e.from] = e.to;
+        taken[e.to] = true;
+    }
+    return tracking;
 }
 
-static void solve_fleet(App& app) {
-    auto frames = get_export_frames(app);
-    if (frames.empty()) { app.pipeline_log = "No frames to solve"; return; }
+// ── Contour-based drone placement (replaces Poisson disk) ───────────────────
+static void contour_place_drones(App& app, int img_idx) {
+    if (img_idx < 0 || img_idx >= (int)app.images.size()) return;
+    auto& img = app.images[img_idx];
+    if (img.pixels.empty()) return;
+    img.pts.clear();
+    int N = app.dist_perimeter_n;
+    float bg = app.bg_white_thresh;
+    auto contours = extract_all_contours(img, bg);
+    if (contours.empty()) return;
+    float total_len = 0.f;
+    for (auto& c : contours)
+        for (int i = 1; i < (int)c.size(); ++i) {
+            float dx = (float)(c[i].first-c[i-1].first);
+            float dy = (float)(c[i].second-c[i-1].second);
+            total_len += sqrtf(dx*dx+dy*dy);
+        }
+    int placed = 0;
+    for (auto& contour : contours) {
+        float clen = 0.f;
+        for (int i = 1; i < (int)contour.size(); ++i) {
+            float dx=(float)(contour[i].first-contour[i-1].first);
+            float dy=(float)(contour[i].second-contour[i-1].second);
+            clen += sqrtf(dx*dx+dy*dy);
+        }
+        int nc = (total_len > 0.f) ? std::max(1,(int)roundf(N*clen/total_len)) : 1;
+        if (placed+nc > N) nc = N-placed;
+        if (nc <= 0) break;
+        auto samples = sample_contour(contour, nc);
+        for (auto& [sx,sy] : samples) {
+            AnnotPoint pt;
+            pt.x = sx; pt.y = sy; pt.class_id = app.active_cls;
+            pt.led_on = true; pt.drone_id = placed;
+            img.pts.push_back(pt);
+            ++placed;
+        }
+    }
+    resample_point_colors(img);
+}
 
+static void auto_place_drones(App& app) { contour_place_drones(app, app.cur); }
+
+// ── Process All Frames: Unified Pipeline ────────────────────────────────────
+// 1. Contour-sample frame 0 → reference formation
+// 2. Pad with shadow drones (behind contour) + perimeter standby
+// 3. For each frame: extract contour → classify tracking/hopping → assign
+static void process_all_frames(App& app) {
+    auto frames = get_export_frames(app);
+    if (frames.empty()) { app.pipeline_log = "No frames"; return; }
     int N = app.dist_perimeter_n;
     float max_spd = app.max_speed_px;
     float min_sep = app.min_separation;
+    float bg = app.bg_white_thresh;
 
-    // ── Step 0: Auto-place frame 0 if empty ─────────────────────────────────
+    // Step 1: Place on frame 0
+    contour_place_drones(app, frames[0]);
+    auto& f0 = app.images[frames[0]];
+    if (f0.pts.empty()) { app.pipeline_log = "Frame 0: no content"; return; }
+
+    // Step 2: Pad with shadow + perimeter standby
     {
-        auto& f0 = app.images[frames[0]];
-        if (f0.pts.empty()) {
-            app.last_complexity = -1.f;
-            auto_place_drones_for(app, frames[0]);
-        }
-        if (f0.pts.empty()) {
-            app.pipeline_log = "Frame 0 has no content"; return;
-        }
-    }
-
-    // ── Step 1: Detect corners on all frames ────────────────────────────────
-    std::vector<std::vector<std::pair<float,float>>> all_corners(frames.size());
-    for (int fi = 0; fi < (int)frames.size(); ++fi)
-        all_corners[fi] = detect_corners(app.images[frames[fi]], std::min(N/4, 40));
-
-    // ── Step 2: Center of mass for all frames ───────────────────────────────
-    std::vector<std::pair<float,float>> all_com(frames.size());
-    for (int fi = 0; fi < (int)frames.size(); ++fi)
-        all_com[fi] = content_center_of_mass(app.images[frames[fi]], app.bg_white_thresh);
-
-    // ── Step 3: Inject corner drones on frame 0 ─────────────────────────────
-    {
-        auto& f0 = app.images[frames[0]];
-        for (auto& [cx,cy] : all_corners[0]) {
-            bool near = false;
-            for (auto& pt : f0.pts) {
-                if (!pt.led_on) continue;
-                float dx = pt.x-cx, dy = pt.y-cy;
-                if (sqrtf(dx*dx+dy*dy) < 12.f) { near=true; break; }
+        int active = (int)f0.pts.size();
+        int need = N - active;
+        if (need > 0) {
+            auto contours = extract_all_contours(f0, bg);
+            const uint8_t* raw = f0.pixels.data();
+            float spacing = 8.f;
+            if (!contours.empty()) {
+                float clen = 0.f;
+                for (int i=1;i<(int)contours[0].size();++i) {
+                    float dx=(float)(contours[0][i].first-contours[0][i-1].first);
+                    float dy=(float)(contours[0][i].second-contours[0][i-1].second);
+                    clen += sqrtf(dx*dx+dy*dy);
+                }
+                spacing = std::max(4.f, clen / (float)std::max(active,1));
+                auto& pri = contours[0];
+                int shadow_placed = 0;
+                int shadow_need = std::min(need, (int)pri.size()/2);
+                for (int k = 0; k < shadow_need; ++k) {
+                    int ci = k*(int)pri.size()/shadow_need;
+                    ci = std::clamp(ci, 0, (int)pri.size()-1);
+                    auto [nx,ny] = inward_normal_at(pri, ci, raw, f0.w, f0.h, bg);
+                    float sx = pri[ci].first + nx*spacing;
+                    float sy = pri[ci].second + ny*spacing;
+                    sx = std::clamp(sx, 2.f, (float)(f0.w-3));
+                    sy = std::clamp(sy, 2.f, (float)(f0.h-3));
+                    AnnotPoint sp; sp.x=sx; sp.y=sy; sp.led_on=false;
+                    sp.color=IM_COL32(0,0,0,0); sp.drone_id=active+shadow_placed;
+                    f0.pts.push_back(sp); ++shadow_placed;
+                }
+                need = N - (int)f0.pts.size();
             }
-            if (!near && (int)f0.pts.size() < N) {
-                AnnotPoint cp; cp.x=cx; cp.y=cy;
-                cp.class_id=app.active_cls; cp.led_on=true;
-                f0.pts.push_back(cp);
-            }
+            if (need > 0) place_perimeter_standby(f0.pts, need, f0.w, f0.h, app.active_cls);
         }
-        resample_point_colors(f0);
+        for (int i=0;i<(int)f0.pts.size();++i) f0.pts[i].drone_id = i;
     }
 
-    // ── Step 4: Pad frame 0 with perimeter standby ──────────────────────────
-    {
-        auto& f0 = app.images[frames[0]];
-        while ((int)f0.pts.size() > N) f0.pts.pop_back();
-        int need = N - (int)f0.pts.size();
-        place_standby_perimeter(f0.pts, need, f0.w, f0.h, app.active_cls);
-        for (int i = 0; i < (int)f0.pts.size(); ++i)
-            f0.pts[i].drone_id = i;
-    }
-
-    // ── Step 5: Propagate through all frames ────────────────────────────────
-    float total_dist = 0.f, max_dist = 0.f;
-    int total_moves = 0, total_standby = 0, total_activated = 0;
+    // Step 3: Process each subsequent frame
+    float total_dist=0.f, max_dist=0.f;
+    int total_moves=0, total_hops=0, total_standby=0;
 
     for (int fi = 1; fi < (int)frames.size(); ++fi) {
-        const auto& prev_img = app.images[frames[fi-1]];
-        auto& curr_img = app.images[frames[fi]];
+        auto& prev = app.images[frames[fi-1]];
+        auto& curr = app.images[frames[fi]];
 
-        // Start with EXACT copy of previous frame
-        curr_img.pts = prev_img.pts;
-
-        // Global translation
-        float gdx = all_com[fi].first  - all_com[fi-1].first;
-        float gdy = all_com[fi].second - all_com[fi-1].second;
-        float gd = sqrtf(gdx*gdx + gdy*gdy);
-        bool has_shift = (gd > 1.5f); // only apply if meaningful
-        if (gd > max_spd) { float r = max_spd/gd; gdx*=r; gdy*=r; }
-
-        // Apply global shift to ALL drones (rigid body motion)
-        if (has_shift) {
-            for (auto& d : curr_img.pts) {
-                d.x += gdx; d.y += gdy;
-                d.x = std::clamp(d.x, 1.f, (float)(curr_img.w-2));
-                d.y = std::clamp(d.y, 1.f, (float)(curr_img.h-2));
+        // Generate target pixel positions for this frame
+        auto contours = extract_all_contours(curr, bg);
+        std::vector<AnnotPoint> targets;
+        {
+            float tlen=0.f;
+            for (auto& c:contours) for(int i=1;i<(int)c.size();++i){
+                float dx=(float)(c[i].first-c[i-1].first);
+                float dy=(float)(c[i].second-c[i-1].second);
+                tlen+=sqrtf(dx*dx+dy*dy);
+            }
+            int placed=0;
+            for (auto& contour:contours) {
+                float clen=0.f;
+                for(int i=1;i<(int)contour.size();++i){
+                    float dx=(float)(contour[i].first-contour[i-1].first);
+                    float dy=(float)(contour[i].second-contour[i-1].second);
+                    clen+=sqrtf(dx*dx+dy*dy);
+                }
+                int nc=(tlen>0.f)?std::max(1,(int)roundf(N*clen/tlen)):1;
+                if(placed+nc>N) nc=N-placed;
+                if(nc<=0) break;
+                auto samp=sample_contour(contour,nc);
+                for(auto& [sx,sy]:samp){
+                    AnnotPoint pt; pt.x=sx; pt.y=sy;
+                    pt.class_id=app.active_cls; pt.led_on=true;
+                    targets.push_back(pt); ++placed;
+                }
             }
         }
 
-        // For each active drone: check if still on content
-        for (auto& drone : curr_img.pts) {
-            if (!drone.led_on) continue;
+        // Classify tracking vs hopping
+        auto tracking = classify_tracking_hopping(prev.pts, targets, max_spd);
 
-            float orig_x = drone.x, orig_y = drone.y;
-            bool ok = slide_to_nearest_content(curr_img, drone.x, drone.y,
-                                                 max_spd * 0.5f, app.bg_white_thresh);
-            if (!ok) {
-                // Content gone, no nearby content → standby
-                drone.led_on = false;
-                drone.color = IM_COL32(0,0,0,0);
+        // Start from copy of prev
+        curr.pts = prev.pts;
+        std::vector<bool> tgt_used(targets.size(), false);
+
+        // Apply tracking (drone follows its pixel smoothly)
+        for (int i=0;i<(int)tracking.size();++i) {
+            int ti = tracking[i];
+            if (ti < 0) continue;
+            tgt_used[ti] = true;
+            auto& d = curr.pts[i];
+            float dx=targets[ti].x-d.x, dy=targets[ti].y-d.y;
+            float dist=sqrtf(dx*dx+dy*dy);
+            d.x=targets[ti].x; d.y=targets[ti].y; d.led_on=true;
+            if(dist>0.5f){total_dist+=dist;++total_moves;}
+            if(dist>max_dist) max_dist=dist;
+        }
+
+        // Untracked active drones → check content, go hidden if needed
+        for (int i=0;i<(int)curr.pts.size();++i) {
+            if (i<(int)tracking.size() && tracking[i]>=0) continue;
+            if (!curr.pts[i].led_on) continue;
+            bool on = is_content_px(curr.pixels.data(), curr.w, curr.h,
+                (int)roundf(curr.pts[i].x), (int)roundf(curr.pts[i].y), bg);
+            if (!on) {
+                curr.pts[i].led_on=false; curr.pts[i].color=IM_COL32(0,0,0,0);
                 ++total_standby;
-            } else {
-                float dx = drone.x - orig_x, dy = drone.y - orig_y;
-                float d = sqrtf(dx*dx + dy*dy);
-                if (d > 0.5f) { total_dist += d; ++total_moves; }
-                if (d > max_dist) max_dist = d;
             }
         }
 
-        // Activate standby drones for uncovered corners on THIS frame
-        for (auto& [cx,cy] : all_corners[fi]) {
-            if (!is_content_pixel(curr_img, (int)cx, (int)cy, app.bg_white_thresh))
-                continue;
-            bool covered = false;
-            for (auto& d : curr_img.pts) {
-                if (!d.led_on) continue;
-                float dx = d.x-cx, dy = d.y-cy;
-                if (sqrtf(dx*dx+dy*dy) < 14.f) { covered=true; break; }
+        // Hopping: assign hidden drones to uncovered target pixels
+        for (int ti=0;ti<(int)targets.size();++ti) {
+            if (tgt_used[ti]) continue;
+            float best_d=1e9f; int best_i=-1;
+            for (int i=0;i<(int)curr.pts.size();++i) {
+                if (curr.pts[i].led_on) continue;
+                float dx=curr.pts[i].x-targets[ti].x, dy=curr.pts[i].y-targets[ti].y;
+                float d=sqrtf(dx*dx+dy*dy);
+                if(d<best_d){best_d=d;best_i=i;}
             }
-            if (covered) continue;
-
-            // Find closest standby drone
-            float best = 1e9f; int best_i = -1;
-            for (int i = 0; i < (int)curr_img.pts.size(); ++i) {
-                if (curr_img.pts[i].led_on) continue;
-                float dx = curr_img.pts[i].x - cx, dy = curr_img.pts[i].y - cy;
-                float d = sqrtf(dx*dx+dy*dy);
-                if (d < best) { best=d; best_i=i; }
-            }
-            if (best_i >= 0) {
-                auto& sd = curr_img.pts[best_i];
-                float dx = cx-sd.x, dy = cy-sd.y, dd = sqrtf(dx*dx+dy*dy);
-                if (dd <= max_spd) { sd.x=cx; sd.y=cy; sd.led_on=true; ++total_activated; }
-                else { float r=max_spd/dd; sd.x+=dx*r; sd.y+=dy*r; } // move toward, stay dark
-            }
-        }
-
-        // Pre-position standby toward NEXT frame's needs
-        if (fi + 1 < (int)frames.size()) {
-            for (auto& [cx,cy] : all_corners[fi+1]) {
-                bool covered = false;
-                for (auto& d : curr_img.pts) {
-                    if (!d.led_on) continue;
-                    float dx=d.x-cx,dy=d.y-cy;
-                    if (sqrtf(dx*dx+dy*dy)<15.f) {covered=true;break;}
-                }
-                if (covered) continue;
-                float best=1e9f; int best_i=-1;
-                for (int i=0;i<(int)curr_img.pts.size();++i) {
-                    if (curr_img.pts[i].led_on) continue;
-                    float dx=curr_img.pts[i].x-cx,dy=curr_img.pts[i].y-cy;
-                    float d=sqrtf(dx*dx+dy*dy);
-                    if (d<best){best=d;best_i=i;}
-                }
-                if (best_i>=0) {
-                    auto& sd=curr_img.pts[best_i];
-                    float dx=cx-sd.x,dy=cy-sd.y,dd=sqrtf(dx*dx+dy*dy);
-                    if (dd>1.f) { float r=std::min(max_spd/dd,1.f); sd.x+=dx*r; sd.y+=dy*r; }
+            if (best_i>=0) {
+                auto& sd=curr.pts[best_i];
+                if (best_d<=max_spd) {
+                    sd.x=targets[ti].x; sd.y=targets[ti].y;
+                    sd.led_on=true; ++total_hops;
+                } else {
+                    float dx=targets[ti].x-sd.x, dy=targets[ti].y-sd.y;
+                    float r=max_spd/best_d;
+                    sd.x+=dx*r; sd.y+=dy*r;
                 }
             }
         }
 
-        enforce_min_separation(curr_img.pts, min_sep);
-        resample_point_colors(curr_img);
-        for (auto& d : curr_img.pts) if (!d.led_on) d.color = IM_COL32(0,0,0,0);
-        app.export_progress = (float)fi / (float)frames.size();
+        enforce_separation(curr.pts, min_sep);
+        resample_point_colors(curr);
+        for (auto& d:curr.pts) if(!d.led_on) d.color=IM_COL32(0,0,0,0);
+        app.export_progress = (float)fi/(float)frames.size();
     }
 
     app.export_progress = 0.f;
     app.solve_max_dist = max_dist;
-    app.solve_avg_dist = total_moves > 0 ? total_dist / total_moves : 0.f;
+    app.solve_avg_dist = total_moves>0 ? total_dist/total_moves : 0.f;
     app.fleet_solved = true;
     char log[400];
     snprintf(log, sizeof(log),
-        "Fleet solved: %d frames, %d drones\n"
-        "Avg: %.1fpx  Max: %.1fpx\n"
-        "Standby: %d  Activated: %d",
-        (int)frames.size(), N, app.solve_avg_dist, app.solve_max_dist,
-        total_standby, total_activated);
+        "Processed: %d frames, %d drones\n"
+        "Tracking: %d (avg %.1fpx, max %.1fpx)\n"
+        "Hops: %d  Standby: %d",
+        (int)frames.size(), N, total_moves,
+        app.solve_avg_dist, app.solve_max_dist,
+        total_hops, total_standby);
     app.pipeline_log = log; SDL_Log("%s", log);
 }
 
-// ── Unified "Process All Frames" ────────────────────────────────────────────
-static void process_all_frames(App& app) {
-    auto frames = get_export_frames(app);
-    if (frames.empty()) { app.pipeline_log = "No frames loaded"; return; }
-    app.last_complexity = -1.f;
-    auto_place_drones_for(app, frames[0]);
-    for (int fi = 1; fi < (int)frames.size(); ++fi)
-        app.images[frames[fi]].pts.clear();
-    solve_fleet(app);
-}
 
-// ── Two-pool importance-weighted Poisson disk auto-place ──────────────────────
-//
-// Restores the original CoordLabeler algorithm with fully controllable parameters.
-// Smart mode auto-derives all tunable values from image analysis.
-//
-// Edge pool (always):
-//   Silhouette pixels (touch bg) + color-boundary pixels (strong neighbor gradient)
-//   + dark outline pixels (dark + gradient > outline_hard_thresh).
-//   Weight = 1 + gradient/scale.  Outline pixels get outline_boost multiplier.
-//   Bg-touching pixels get bg_touch_boost multiplier.
-//
-// Fill pool (optional, auto_infill only):
-//   Interior content pixels; weight proportional to color saturation.
-//
-// Shared Poisson disk grid enforces min_dist = sqrt(content/N) * density.
-static void auto_place_drones_for(App& app, int img_idx) {
-    if (img_idx < 0 || img_idx >= (int)app.images.size()) return;
-    auto& img = app.images[img_idx];
-    if (img.pixels.empty()) return;
-
-    // Clear existing points before placing new ones
-    img.pts.clear();
-    app.selected_pt = -1;
-
-    if (app.smart_mode) run_smart_analysis(app, img_idx);
-
-    // Resolve effective parameters
-    float bg_wt   = app.bg_white_thresh;
-    float dk_t    = app.smart_mode ? app.smart_dark_thresh   : app.dark_thresh;
-    float eg_t    = app.smart_mode ? app.smart_grad_thresh   : app.edge_grad_thresh;
-    float oh_t    = app.outline_hard_thresh;
-    float o_boost = app.smart_mode ? app.smart_outline_boost : app.outline_boost;
-    float bg_b    = app.bg_touch_boost;
-    float gw_sc   = app.grad_weight_scale;
-    float p_dens  = app.smart_mode ? app.smart_poisson       : app.poisson_density;
-    // Fill drones only when explicitly enabled via checkbox
-    bool  do_fill = app.auto_infill;
-    int   fill_p  = app.fill_pct;
-    int   N       = app.dist_perimeter_n;
-
-    const int      w   = img.w;
-    const int      h   = img.h;
-    const uint8_t* raw = img.pixels.data();
-
-    // Border margin: exclude pixels within this many pixels of the image edge
-    int border_margin = std::max(2, (int)(std::min(w, h) * 0.02f));
-
-    auto is_bg_px = [&](int x, int y) -> bool {
-        if (x<0||y<0||x>=w||y>=h) return true;
-        int i=(y*w+x)*4;
-        return raw[i+3]<10||(raw[i]>bg_wt&&raw[i+1]>bg_wt&&raw[i+2]>bg_wt);
-    };
-
-    auto is_border_px = [&](int x, int y) -> bool {
-        return x < border_margin || y < border_margin
-            || x >= w - border_margin || y >= h - border_margin;
-    };
-
-    // Spacing mode: derive N from perimeter length / desired spacing
-    if (app.spacing_mode) {
-        static const int DX[]={1,-1,0,0}, DY[]={0,0,1,-1};
-        long long sil=0;
-        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-            if (is_bg_px(x,y)) continue;
-            for (int d=0;d<4;++d)
-                if (is_bg_px(x+DX[d],y+DY[d])) { ++sil; break; }
-        }
-        float sp = std::max(1.0f,(float)app.drone_spacing_px);
-        N = std::clamp((int)(sil/sp), 10, 9999);
-    }
-    N = std::max(1,N);
-
-    static const int DX4[]={1,-1,0,0}, DY4[]={0,0,1,-1};
-
-    std::vector<float> edge_w(w*h,0.0f), fill_w(w*h,0.0f);
-    long long edge_px=0, fill_px=0;
-
-    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-        int i=(y*w+x)*4;
-        if (is_bg_px(x,y)) continue;
-        if (is_border_px(x,y)) continue;  // skip pixels near image edges
-        uint8_t r=raw[i],g=raw[i+1],b=raw[i+2];
-        float max_grad=0.0f; bool touches_bg=false;
-        for (int d=0;d<4;++d) {
-            int nx=x+DX4[d],ny=y+DY4[d];
-            if (is_bg_px(nx,ny)){max_grad=255.f;touches_bg=true;continue;}
-            int ni=(ny*w+nx)*4;
-            float dr=(float)r-raw[ni],dg=(float)g-raw[ni+1],db=(float)b-raw[ni+2];
-            float dist=sqrtf(dr*dr+dg*dg+db*db);
-            if(dist>max_grad)max_grad=dist;
-        }
-        bool is_dark    = (r<dk_t && g<dk_t && b<dk_t);
-        bool is_edge    = touches_bg || (max_grad>eg_t);
-        bool is_outline = is_dark && (max_grad>oh_t);
-
-        if (is_edge || is_outline) {
-            float wv = 1.0f + max_grad/gw_sc;
-            if (is_outline) wv *= o_boost;
-            if (touches_bg) wv *= bg_b;
-            edge_w[y*w+x] = wv;
-            ++edge_px;
-        } else {
-            int maxc=std::max({r,g,b}), minc=std::min({r,g,b});
-            float sat=(float)(maxc-minc)/255.0f;
-            fill_w[y*w+x] = app.fill_sat_base + sat*(1.0f-app.fill_sat_base);
-            ++fill_px;
-        }
-    }
-
-    if (edge_px==0&&fill_px==0) { SDL_Log("Auto place: no content"); return; }
-
-    int N_edge=N, N_fill=0;
-    if (do_fill && fill_px>0) {
-        int fp = std::clamp(fill_p,5,80);
-        N_fill = std::max(1, N*fp/100);
-        N_edge = N - N_fill;
-    }
-    N_edge = std::max(1,N_edge);
-
-    auto build_cdf=[&](const std::vector<float>& wmap)
-        ->std::pair<std::vector<std::pair<float,int>>,float>
-    {
-        std::vector<std::pair<float,int>> cdf;
-        float cum=0.0f;
-        for (int i=0;i<w*h;++i) {
-            if(wmap[i]<=0.0f) continue;
-            cum+=wmap[i]; cdf.push_back({cum,i});
-        }
-        return {std::move(cdf),cum};
-    };
-
-    auto [ecdf,ecum] = build_cdf(edge_w);
-    auto [fcdf,fcum] = build_cdf(fill_w);
-
-    long long total_content = edge_px+fill_px;
-    float min_dist = sqrtf((float)total_content/(float)N)*p_dens;
-    min_dist = std::max(min_dist,1.0f);
-    float cell_sz = min_dist/1.4142f;
-    int gw=(int)ceilf((float)w/cell_sz)+2;
-    int gh=(int)ceilf((float)h/cell_sz)+2;
-    std::vector<int> grid(gw*gh,-1);
-
-    auto to_cell=[&](float cx,float cy)->int {
-        return std::clamp((int)(cy/cell_sz),0,gh-1)*gw
-              +std::clamp((int)(cx/cell_sz),0,gw-1);
-    };
-    auto too_close=[&](int ix,int iy)->bool {
-        int gx=(int)((float)ix/cell_sz), gy=(int)((float)iy/cell_sz);
-        float md2=min_dist*min_dist;
-        for (int dy2=-2;dy2<=2;++dy2) for (int dx2=-2;dx2<=2;++dx2) {
-            int cx2=gx+dx2,cy2=gy+dy2;
-            if(cx2<0||cy2<0||cx2>=gw||cy2>=gh) continue;
-            int idx=grid[cy2*gw+cx2]; if(idx<0) continue;
-            float ddx=(float)(ix-idx%w), ddy=(float)(iy-idx/w);
-            if(ddx*ddx+ddy*ddy<md2) return true;
-        }
-        return false;
-    };
-
-    uint32_t rng=0xDEADBEEFu;
-    auto randf=[&]()->float {
-        rng=rng*1664525u+1013904223u;
-        return (float)(rng>>8)*(1.0f/(float)(1<<24));
-    };
-
-    auto try_place=[&](const std::vector<std::pair<float,int>>& cdf,
-                       float cum, int target, int max_tries)->int
-    {
-        if(cdf.empty()||cum<=0.0f||target<=0) return 0;
-        int placed=0;
-        for (int att=0;att<max_tries&&placed<target;++att) {
-            float rv=randf()*cum;
-            auto it=std::lower_bound(cdf.begin(),cdf.end(),
-                std::make_pair(rv,0),[](auto&a,auto&b){return a.first<b.first;});
-            if(it==cdf.end()) it=std::prev(cdf.end());
-            int pidx=it->second;
-            int px_i=pidx%w, py_i=pidx/w;
-            if(too_close(px_i,py_i)) continue;
-            grid[to_cell((float)px_i,(float)py_i)]=pidx;
-            ImU32 col=drone_color(img,px_i,py_i);
-            img.pts.push_back({(float)px_i,(float)py_i,app.active_cls,col});
-            ++placed;
-        }
-        return placed;
-    };
-
-    int ep = try_place(ecdf,ecum,N_edge,N_edge*50);
-
-    // Fallback: relax Poisson spacing if edge pool too sparse
-    if (ep < N_edge && !ecdf.empty()) {
-        float md2=min_dist*0.55f;
-        cell_sz=md2/1.4142f;
-        gw=(int)ceilf((float)w/cell_sz)+2;
-        gh=(int)ceilf((float)h/cell_sz)+2;
-        grid.assign(gw*gh,-1);
-        for (auto& pt:img.pts) {
-            int gc=to_cell(pt.x,pt.y);
-            if(gc>=0&&gc<(int)grid.size())
-                grid[gc]=(int)pt.y*w+(int)pt.x;
-        }
-        ep+=try_place(ecdf,ecum,N_edge-ep,(N_edge-ep)*30);
-    }
-    int fp=try_place(fcdf,fcum,N_fill,N_fill*50);
-
-    app.selected_pt=-1;
-    SDL_Log("Auto place [%s]: edge=%d fill=%d  N=%d  dist=%.1fpx",
-            img.path.filename().string().c_str(), ep, fp, N, min_dist);
-}
-
-static void auto_place_drones(App& app) { auto_place_drones_for(app,app.cur); }
 
 
 // ── Animation ────────────────────────────────────────────────────────────────
@@ -3234,275 +2903,67 @@ static void draw_panel_annotations(App& app) {
 
     // ── Draw Mode ─────────────────────────────────────────────────────────────
     ImGui::Spacing();
-    ImGui::SeparatorText("Drone Placement");
-
     bool no_image = (app.cur < 0 || app.images.empty());
+    // ── Drone Show Settings ──────────────────────────────────────────────────
+    ImGui::SeparatorText("Drone Show");
 
-    // ── Smart Mode toggle + readout ───────────────────────────────────────────
-    {
-        bool was = app.smart_mode;
-        ImGui::PushStyleColor(ImGuiCol_FrameBg,
-            app.smart_mode ? IM_COL32(40,90,140,200) : IM_COL32(55,55,65,200));
-        ImGui::Checkbox("Smart Mode", &app.smart_mode);
-        ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(
-                "Analyses the image and auto-derives all Poisson parameters.\n\n"
-                "DRONE-SHOW METRICS:\n"
-                "  outline_pct  — dark outline fraction → outline_boost\n"
-                "  hue_count    — color regions → dark_thresh, infill\n"
-                "  perim_density— jaggedness → Poisson density\n"
-                "  avg_grad     — art crispness → edge gradient thresh\n\n"
-                "Disable to tune every parameter manually.");
-        // Seed manual sliders when switching off
-        if (was && !app.smart_mode && app.last_complexity >= 0.0f) {
-            app.dark_thresh      = app.smart_dark_thresh;
-            app.edge_grad_thresh = app.smart_grad_thresh;
-            app.outline_boost    = app.smart_outline_boost;
-            app.poisson_density  = app.smart_poisson;
-            app.auto_infill      = app.smart_infill;
-            app.fill_pct         = app.smart_fill_pct;
-            app.dist_perimeter_n = app.smart_N;
-        }
-    }
-
-    // Smart readout
-    if (app.smart_mode && app.last_complexity >= 0.0f) {
-        float c = app.last_complexity;
-        ImVec4 bar_col = (c<0.35f) ? ImVec4(0.2f,0.75f,0.2f,1)
-                       : (c<0.65f) ? ImVec4(0.85f,0.70f,0.1f,1)
-                                   : ImVec4(0.85f,0.2f,0.2f,1);
-        const char* lbl = (c<0.35f)?"Simple":(c<0.65f)?"Moderate":"Complex";
-        char prog[48]; snprintf(prog,sizeof(prog),"%s  %.0f%%",lbl,c*100.f);
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, bar_col);
-        ImGui::ProgressBar(c, ImVec2(-1,14), prog);
-        ImGui::PopStyleColor();
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(170,170,190,255));
-        ImGui::Text("  Hues:%-2d  Outlines:%.0f%%  Jagged:%.2f",
-                    app.smart_hue_count, app.smart_outline_pct*100.f,
-                    app.smart_perim_density);
-        ImGui::PopStyleColor();
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(140,210,140,255));
-        ImGui::Text("  N:%-4d  boost:%.1f  dthr:%.0f  gthr:%.0f  pois:%.2f%s",
-                    app.smart_N, app.smart_outline_boost, app.smart_dark_thresh,
-                    app.smart_grad_thresh, app.smart_poisson,
-                    app.smart_infill ? " +fill" : "");
-        ImGui::PopStyleColor();
-    } else if (app.smart_mode && !no_image) {
-        ImGui::TextDisabled("  Run Auto Place to analyse.");
-    }
-    ImGui::Spacing();
-
-    // ── Placement mode ────────────────────────────────────────────────────────
-    {
-        float hw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x)*0.5f;
-        // Count mode
-        ImGui::PushStyleColor(ImGuiCol_Button,
-            !app.spacing_mode?IM_COL32(45,80,130,255):IM_COL32(38,38,45,255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(60,100,160,255));
-        if (ImGui::Button("Count (N)##m", ImVec2(hw2,0))){ app.spacing_mode=false; }
-        ImGui::PopStyleColor(2); ImGui::SameLine();
-        // Spacing mode
-        ImGui::PushStyleColor(ImGuiCol_Button,
-            app.spacing_mode?IM_COL32(45,80,130,255):IM_COL32(38,38,45,255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(60,100,160,255));
-        if (ImGui::Button("Spacing (px)##m", ImVec2(-1,0))){ app.spacing_mode=true; }
-        ImGui::PopStyleColor(2);
-    }
-    ImGui::Spacing();
-
-    if (!app.spacing_mode) {
-        // Count mode — show N slider (smart mode overrides the actual value used)
-        ImGui::Text("Total drones (N)");
-        float sw = ImGui::GetContentRegionAvail().x - 62.f;
-        ImGui::SetNextItemWidth(sw>40?sw:40);
-        ImGui::SliderInt("##N", &app.dist_perimeter_n, 10, 1000);
-        ImGui::SameLine(); ImGui::SetNextItemWidth(-1);
-        ImGui::InputInt("##Nv", &app.dist_perimeter_n, 0, 0);
-        app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 9999);
-        if (app.smart_mode && app.last_complexity >= 0)
-            ImGui::TextDisabled("  Smart suggests N = %d (using slider value)", app.smart_N);
-    } else {
-        ImGui::Text("Drone spacing (px)");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderInt("##dsp", &app.drone_spacing_px, 1, 80);
-        app.drone_spacing_px = std::clamp(app.drone_spacing_px, 1, 9999);
-        ImGui::TextDisabled("  N = perimeter / spacing");
-    }
-    ImGui::Spacing();
-
-    // ── Manual parameters (all greyed in smart mode) ──────────────────────────
-    if (app.smart_mode) ImGui::BeginDisabled();
-    if (ImGui::TreeNode("Edge Detection")) {
-        ImGui::Text("Dark pixel threshold");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Pixels with all channels below this are\n"
-                              "treated as dark outlines. (Smart: %.0f)", app.smart_dark_thresh);
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##dt", &app.dark_thresh, 40.f, 150.f, "%.0f");
-
-        ImGui::Text("Edge gradient threshold");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Min color distance to a neighbor to be considered\n"
-                              "a color boundary. Lower = more edges. (Smart: %.0f)",
-                              app.smart_grad_thresh);
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##egt", &app.edge_grad_thresh, 10.f, 80.f, "%.0f");
-
-        ImGui::Text("Outline hard threshold");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Dark pixel also needs gradient > this\n"
-                              "to be classified as a hard outline edge.");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##oht", &app.outline_hard_thresh, 5.f, 50.f, "%.0f");
-
-        ImGui::Text("Background white threshold");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Pixels with all channels > this are background.");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##bgwt", &app.bg_white_thresh, 180.f, 254.f, "%.0f");
-
-        ImGui::TreePop();
-    }
-
-    if (ImGui::TreeNode("Weighting")) {
-        ImGui::Text("Outline boost");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Weight multiplier for dark outline pixels.\n"
-                              "Higher → outlines win the sampling budget. (Smart: %.1f)",
-                              app.smart_outline_boost);
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##ob", &app.outline_boost, 1.f, 8.f, "%.1f");
-
-        ImGui::Text("Background-touch boost");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Extra weight for pixels on the outer silhouette.");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##bgtb", &app.bg_touch_boost, 1.f, 4.f, "%.1f");
-
-        ImGui::Text("Gradient weight scale");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Edge weight = 1 + gradient / this.\n"
-                              "Lower = stronger gradient emphasis.");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##gws", &app.grad_weight_scale, 10.f, 100.f, "%.0f");
-
-        ImGui::Text("Fill saturation base");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Minimum weight for fill pixels (0=only vivid, 1=uniform).");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##fsb", &app.fill_sat_base, 0.f, 1.f, "%.2f");
-
-        ImGui::TreePop();
-    }
-
-    if (ImGui::TreeNode("Poisson Disk")) {
-        ImGui::Text("Density multiplier");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("min_dist = sqrt(content/N) * this.\n"
-                              "Lower = tighter packing. (Smart: %.2f)", app.smart_poisson);
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##pd", &app.poisson_density, 0.3f, 1.2f, "%.2f");
-        ImGui::TreePop();
-    }
-    if (app.smart_mode) ImGui::EndDisabled();
-
-    if (ImGui::TreeNode("Fill (interior)")) {
-        ImGui::Checkbox("Enable fill drones", &app.auto_infill);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Place additional drones inside color regions.\n"
-                              "Useful for characters with large solid areas.");
-        if (app.auto_infill) {
-            ImGui::Text("Fill %%");
-            ImGui::SetNextItemWidth(-1);
-            ImGui::SliderInt("##fp", &app.fill_pct, 5, 60);
-            app.fill_pct = std::clamp(app.fill_pct,5,60);
-        }
-        ImGui::TreePop();
-    }
-    ImGui::Spacing();
-
-    // ── Drone Fleet Controls ───────────────────────────────────────────────────
-    ImGui::SeparatorText("Fleet Constraints");
-
-    ImGui::Text("Max speed"); ImGui::SameLine(100);
+    ImGui::Text("Drones (N)"); ImGui::SameLine(100);
     ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##maxspd", &app.max_speed_px, 1.f, 200.f, "%.0f px/frame");
+    ImGui::SliderInt("##N", &app.dist_perimeter_n, 10, 1000);
+    app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 9999);
 
-    ImGui::Text("Min separation"); ImGui::SameLine(100);
+    ImGui::Text("BG Threshold"); ImGui::SameLine(100);
     ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##minsep", &app.min_separation, 1.f, 30.f, "%.0f px");
+    ImGui::SliderFloat("##bgt", &app.bg_white_thresh, 100.f, 254.f, "%.0f");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Pixels brighter than this are background.\n"
+                          "Lower = more content detected.");
+
+    ImGui::Text("Max Speed"); ImGui::SameLine(100);
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##spd", &app.max_speed_px, 1.f, 200.f, "%.0f px/frame");
+
+    ImGui::Text("Min Separation"); ImGui::SameLine(100);
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##sep", &app.min_separation, 1.f, 30.f, "%.0f px");
 
     ImGui::Checkbox("Show IDs", &app.show_drone_ids);
     ImGui::SameLine();
     ImGui::Checkbox("Trajectories", &app.show_trajectories);
+    ImGui::SameLine();
+    ImGui::Checkbox("Fill Interior", &app.auto_infill);
+
     ImGui::Spacing();
 
     // ── Action Buttons ───────────────────────────────────────────────────────
     if (no_image) ImGui::BeginDisabled();
 
-    // Auto Place (single frame) — useful for previewing placement on frame 0
     ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(70,55,140,255));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(95,75,185,255));
-    if (ImGui::Button("Auto Place (this frame)", ImVec2(-1,0))) {
-        app.last_complexity=-1.f;
+    if (ImGui::Button("Place Drones (this frame)", ImVec2(-1,0)))
         auto_place_drones(app);
-    }
     ImGui::PopStyleColor(2);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Place drones on current frame only.\n"
-                          "Use this to preview/tune placement on frame 0\n"
-                          "before processing all frames.");
+        ImGui::SetTooltip("Contour-based deterministic placement.\n"
+                          "Same image = same positions. Always.");
 
     ImGui::Spacing();
 
-    // Process All Frames — the main action
     ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(180,100,20,255));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(220,130,30,255));
-    if (ImGui::Button("Process All Frames", ImVec2(-1, 32))) {
+    if (ImGui::Button("Process All Frames", ImVec2(-1, 32)))
         process_all_frames(app);
-    }
     ImGui::PopStyleColor(2);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Unified pipeline (Smart + Fleet):\n"
-                          "1. Auto Place on frame 0 (Smart Mode)\n"
-                          "2. Detect corners on all frames\n"
-                          "3. Propagate drones with tracking\n"
-                          "4. Global translation following\n"
-                          "5. Speed-clamped interpolation\n"
-                          "6. Standby drones on perimeter\n"
-                          "7. Look-ahead pre-positioning\n"
-                          "8. Minimum separation enforcement");
+        ImGui::SetTooltip("Contour sampling + tracking/hopping assignment:\n"
+                          "1. Place on frame 0 (deterministic contour)\n"
+                          "2. Shadow drones behind contour\n"
+                          "3. Track pixels frame-to-frame\n"
+                          "4. Hop hidden drones to new positions\n"
+                          "5. Enforce separation constraints");
 
     if (no_image) ImGui::EndDisabled();
 
-    // Live preview mode checkbox
-    ImGui::Checkbox("Live Preview", &app.auto_place_mode);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Auto-reruns placement on current frame when settings change.");
-
-    // Detect changes → live recompute (single frame only)
-    if (app.auto_place_mode && !no_image) {
-        int h2 = app.dist_perimeter_n ^ (app.smart_mode?1:0)
-               ^ ((int)(app.dark_thresh*10))
-               ^ ((int)(app.edge_grad_thresh*10))
-               ^ ((int)(app.outline_boost*100))
-               ^ ((int)(app.poisson_density*1000))
-               ^ (app.auto_infill?0x10000:0)
-               ^ (app.fill_pct<<17)
-               ^ (app.drone_spacing_px<<24)
-               ^ (app.spacing_mode?0x1000000:0)
-               ^ (app.cur*0x7FFFF);
-        if (h2 != app.last_preview_hash) {
-            app.last_complexity=-1.f;
-            auto_place_drones(app);
-            app.last_preview_hash = h2;
-        }
-    } else {
-        app.last_preview_hash = 0;
-    }
-
-    // Solve stats
     if (app.fleet_solved) {
         ImGui::Separator();
         ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(237,180,50,255));
@@ -3511,8 +2972,6 @@ static void draw_panel_annotations(App& app) {
     }
     ImGui::Spacing();
 
-    // ── Points for current image ──────────────────────────────────────────────
-    ImGui::Spacing();
     ImGui::SeparatorText("Points");
 
     if (app.cur < 0 || app.images.empty()) {
