@@ -3,3 +3,10 @@
 annotations.csv
 annotations.json
 /3Dauto*
+droneshow_tmp
+droneshow.ini
+coord3d
+imgui/
+readcharacters.py
+stb_image.h
+stb_image_write.h

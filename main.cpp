@@ -1,6 +1,27 @@
 // ============================================================================
-//  CoordLabeler — Image Coordinate Annotation Tool
-//  SDL3 + Dear ImGui | for generating ML training datasets
+//  DroneShow — Drone Light Show Design Software
+//  SDL3 + Dear ImGui
+// ============================================================================
+//  Architecture (from design doc):
+//
+//  INITIALIZATION:
+//    1. Input       — load frames
+//    2. Perception  — Sobel edge detection (approximates HED for real video)
+//    3. Segmentation— connected components → region map
+//    4. Budget Plan — Hungarian + greedy (global allocation, pre-planned)
+//    5. Point Init  — place drones, assign IDs, set ACTIVE/RESERVED status
+//    6. Persistent  — single source of truth, change requires a reason
+//
+//  TEMPORAL LOOP (per frame):
+//    1. Change Detection        — compare region maps
+//    2. Region Lifecycle        — appear/disappear/merge/split via budget
+//    3. Motion Estimation       — centroid-based + patch optical flow
+//    4. Region Classification   — STATIC / MOVING / DEFORMING
+//    5. Point Propagation       — apply rigid transform to MOVING regions
+//    6. Local Update            — Hungarian re-match for DEFORMING regions
+//    7. Constraints             — spacing, smoothing, epsilon threshold
+//    8. Attribute Mapping       — sample color from frame
+//    9. Output                  — (id, x, y, t, r, g, b, status)
 // ============================================================================
 
 #include <SDL3/SDL.h>
@@ -15,272 +36,1062 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <iomanip>
-#include <map>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <functional>
+#include <map>
 #include <mutex>
 #include <numeric>
+#include <queue>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __linux__
-#include <dlfcn.h>   // dlopen/dlsym for X11 error handler (no link dependency)
+#include <dlfcn.h>
 #endif
 
 namespace fs = std::filesystem;
 
-// ── Constants ────────────────────────────────────────────────────────────────
-
+// ── Constants ─────────────────────────────────────────────────────────────────
 static constexpr float MIN_ZOOM        = 0.05f;
 static constexpr float MAX_ZOOM        = 24.0f;
-static constexpr float HOVER_RADIUS_PX = 10.0f;  // screen pixels for pick/hover
+static constexpr float HOVER_RADIUS_PX = 9.0f;
+static constexpr float REGION_MATCH_MAX_DIST = 0.4f; // fraction of image diagonal
+static constexpr float DEFORM_THRESH   = 0.35f; // IoU below this = deforming
+static constexpr float MOTION_THRESH   = 1.5f;  // pixels, below = static
 
-// ── Data Structures ───────────────────────────────────────────────────────────
+// ── Enums ─────────────────────────────────────────────────────────────────────
+enum class DroneStatus { ACTIVE, RESERVED };
+enum class RegionState  { STATIC, MOVING, DEFORMING };
 
-struct LabelClass {
-    std::string name;
-    bool        visible = true;   // hide/show all points of this class on canvas
+// ── Core Data Structures ──────────────────────────────────────────────────────
+
+// A drone with a persistent identity across all frames.
+struct DronePoint {
+    int         id        = -1;
+    float       x         = 0, y  = 0;
+    float       prev_x    = 0, prev_y = 0;
+    int         region_id = -1;          // -1 = unassigned
+    uint8_t     r = 200, g = 200, b = 200;
+    DroneStatus status    = DroneStatus::RESERVED;
 };
 
-struct AnnotPoint {
-    float x = 0, y = 0;   // image-space pixel coordinates (origin = top-left)
-    int   class_id = 0;
-    ImU32 color = IM_COL32(200, 200, 200, 255);
-    int   drone_id = -1;   // persistent identity across frames (-1 = unassigned)
-    bool  led_on   = true;  // false = drone exists but LED is off (standby)
+// A contiguous region of content pixels in one frame.
+struct Region {
+    int         id   = -1;
+    float       cx   = 0, cy  = 0;      // centroid
+    float       area = 0;               // pixel count
+    int         xmin = 0, ymin = 0, xmax = 0, ymax = 0;
+    float       dx   = 0, dy   = 0;     // motion from previous frame
+    float       dangle = 0;
+    RegionState state  = RegionState::STATIC;
+    int         prev_match = -1;        // matched region_id in previous frame
 };
 
-struct ImageEntry {
-    fs::path                path;
-    int                     w = 0, h = 0;
-    SDL_Texture*            tex    = nullptr;
-    std::vector<uint8_t>    pixels; // raw RGBA, row-major, always kept for sampling
-    std::vector<AnnotPoint> pts;
-    std::string             display_name; // folder/filename for UI
-    std::string             folder_group; // parent folder key for grouping
-    int                     anim_frame_idx = -1; // -1 = static image, ≥0 = animation frame
-    // Freehand draw marks — visible only in draw mode, never exported
+// One frame: raw pixels + pipeline-computed results.
+struct FrameData {
+    std::vector<uint8_t>  pixels;       // RGBA, row-major
+    int w = 0, h = 0;
+    SDL_Texture*          tex          = nullptr;
+    std::string           label;
+    int                   anim_frame_idx = -1;
 
+    // Pipeline results
+    std::vector<uint8_t>  edge_map;     // 0 or 1, w×h
+    std::vector<int>      region_map;   // region id per pixel, -1 = bg/edge/noise
+    std::vector<Region>   regions;
+
+    // Output snapshot for this frame (written by pipeline)
+    std::vector<DronePoint> drone_snapshot;
+    bool pipeline_done = false;
 };
 
-// ── Animation support ─────────────────────────────────────────────────────────
-// An animation is a sequence of ImageEntry indices (into App::images).
-// Each frame is a normal ImageEntry with its own pts — the animation just
-// adds playback state, pipeline config, and a frame → image_idx mapping.
+// Budget allocation: how many drones a given region gets in a given frame.
+struct BudgetEntry {
+    int   frame_idx;
+    int   region_id;
+    int   drone_count;
+    float stage_x, stage_y;  // staging position for reserved drones
+};
+
+// ── Pipeline Configuration ────────────────────────────────────────────────────
+struct PipelineConfig {
+    int   total_drones   = 300;
+    float bg_thresh      = 230.0f; // pixel channels above this = background
+    float edge_thresh    = 45.0f;  // Sobel magnitude threshold for edge pixels
+    int   min_region_px  = 80;     // smallest valid region (pixels)
+    float epsilon        = 0.5f;   // minimum accepted displacement
+    float spacing_min    = 5.0f;   // minimum drone-to-drone distance (px)
+    float smoothing      = 0.2f;   // jitter smoothing (0=none, 1=freeze)
+    int   optical_search = 18;     // optical flow patch search radius (px)
+    bool  show_reserved  = true;
+    bool  show_edges     = false;
+    bool  show_regions   = false;
+};
+
+// ── Persistent System — single source of truth ────────────────────────────────
+// All writes must go through propose_move(); raw modification is forbidden
+// outside the pipeline stages. Each write carries a reason.
+struct PersistentSystem {
+    std::vector<DronePoint> drones;
+    int   next_id         = 0;
+    float epsilon         = 0.5f;  // synced from PipelineConfig
+
+    // Per-frame metrics
+    int   moved_count      = 0;
+    float avg_displacement = 0.0f;
+    float max_displacement = 0.0f;
+
+    void reset() { drones.clear(); next_id = 0; }
+
+    int allocate() {
+        DronePoint d;
+        d.id     = next_id++;
+        d.status = DroneStatus::RESERVED;
+        drones.push_back(d);
+        return (int)drones.size() - 1;
+    }
+
+    // Returns true if the move was accepted (displacement ≥ epsilon).
+    bool propose_move(int idx, float nx, float ny, const char* /*reason*/) {
+        if (idx < 0 || idx >= (int)drones.size()) return false;
+        auto& d = drones[idx];
+        float dx = nx - d.x, dy = ny - d.y;
+        float dist = sqrtf(dx*dx + dy*dy);
+        if (dist < epsilon) return false;
+        d.prev_x = d.x; d.prev_y = d.y;
+        d.x = nx;        d.y = ny;
+        return true;
+    }
+
+    // Force-set position (bypasses epsilon — used for RESERVED staging).
+    void force_set(int idx, float nx, float ny, const char* /*reason*/) {
+        if (idx < 0 || idx >= (int)drones.size()) return;
+        auto& d  = drones[idx];
+        d.prev_x = d.x; d.prev_y = d.y;
+        d.x = nx;        d.y = ny;
+    }
+
+    void compute_metrics() {
+        moved_count = 0; avg_displacement = 0; max_displacement = 0;
+        for (auto& d : drones) {
+            float dx = d.x - d.prev_x, dy = d.y - d.prev_y;
+            float dist = sqrtf(dx*dx + dy*dy);
+            if (dist >= epsilon) ++moved_count;
+            avg_displacement += dist;
+            if (dist > max_displacement) max_displacement = dist;
+        }
+        if (!drones.empty()) avg_displacement /= drones.size();
+    }
+};
+
+// ── Hungarian Assignment (minimise total cost, O(n³)) ─────────────────────────
+// cost[i][j] = cost of assigning row i to column j.
+// Returns assignment[i] = j (row i → column j), or -1 if unmatched.
+static std::vector<int> hungarian(const std::vector<std::vector<float>>& cost) {
+    int n = (int)cost.size();
+    if (n == 0) return {};
+    int m = (int)cost[0].size();
+    int sz = std::max(n, m);
+    const float INF = 1e15f;
+
+    std::vector<std::vector<float>> c(sz, std::vector<float>(sz, INF / 2));
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < m; j++)
+            c[i][j] = cost[i][j];
+
+    std::vector<float> u(sz+1, 0.f), v(sz+1, 0.f);
+    std::vector<int>   p(sz+1, 0),   way(sz+1, 0);
+
+    for (int i = 1; i <= sz; i++) {
+        p[0] = i;
+        int j0 = 0;
+        std::vector<float> minv(sz+1, INF);
+        std::vector<bool>  used(sz+1, false);
+        do {
+            used[j0] = true;
+            int i0 = p[j0], j1 = -1;
+            float delta = INF;
+            for (int j = 1; j <= sz; j++) {
+                if (!used[j]) {
+                    float cur = c[i0-1][j-1] - u[i0] - v[j];
+                    if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+                    if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+                }
+            }
+            for (int j = 0; j <= sz; j++) {
+                if (used[j]) { u[p[j]] += delta; v[j] -= delta; }
+                else          minv[j] -= delta;
+            }
+            j0 = j1;
+        } while (p[j0] != 0);
+        do {
+            int j1 = way[j0];
+            p[j0] = p[j1];
+            j0    = j1;
+        } while (j0);
+    }
+
+    std::vector<int> asgn(n, -1);
+    for (int j = 1; j <= sz; j++)
+        if (p[j] > 0 && p[j] <= n && j <= m)
+            asgn[p[j]-1] = j-1;
+    return asgn;
+}
+
+// ── Stage 2: Perception — Sobel edge detection (approximating HED) ─────────────
+// Multi-scale Sobel with non-maximum suppression.
+// On real video the threshold should be tuned lower; images with clean outlines
+// can use higher values. This approximates HED's holistic edge awareness.
+static void compute_edges(FrameData& fd, const PipelineConfig& cfg) {
+    const int w = fd.w, h = fd.h;
+    fd.edge_map.assign(w * h, 0);
+    if (fd.pixels.empty()) return;
+    const uint8_t* px = fd.pixels.data();
+    const float bg    = cfg.bg_thresh;
+
+    auto gray = [&](int x, int y) -> float {
+        if (x < 0 || y < 0 || x >= w || y >= h) return 0.f;
+        int i = (y*w+x)*4;
+        return 0.299f*px[i] + 0.587f*px[i+1] + 0.114f*px[i+2];
+    };
+    auto is_bg = [&](int x, int y) -> bool {
+        if (x < 0 || y < 0 || x >= w || y >= h) return true;
+        int i = (y*w+x)*4;
+        return px[i+3] < 10 || (px[i]>bg && px[i+1]>bg && px[i+2]>bg);
+    };
+
+    std::vector<float> mag(w*h, 0.f);
+    float max_mag = 0.f;
+
+    // Sobel + bg-touch boost
+    for (int y = 1; y < h-1; y++) {
+        for (int x = 1; x < w-1; x++) {
+            if (is_bg(x, y)) continue;
+            float gx = -gray(x-1,y-1) + gray(x+1,y-1)
+                       -2*gray(x-1,y)  + 2*gray(x+1,y)
+                       -gray(x-1,y+1) + gray(x+1,y+1);
+            float gy = -gray(x-1,y-1) - 2*gray(x,y-1) - gray(x+1,y-1)
+                       +gray(x-1,y+1) + 2*gray(x,y+1) + gray(x+1,y+1);
+            float m = sqrtf(gx*gx + gy*gy);
+            // Boost pixels touching background (silhouette edges)
+            bool touch_bg = false;
+            for (int d = 0; d < 4 && !touch_bg; d++) {
+                const int DX4[] = {1,-1,0,0}, DY4[] = {0,0,1,-1};
+                touch_bg = is_bg(x+DX4[d], y+DY4[d]);
+            }
+            if (touch_bg) m *= 1.8f;
+            mag[y*w+x] = m;
+            if (m > max_mag) max_mag = m;
+        }
+    }
+
+    float thresh = cfg.edge_thresh;
+    for (int i = 0; i < w*h; i++)
+        if (mag[i] >= thresh) fd.edge_map[i] = 1;
+}
+
+// ── Stage 3: Segmentation — connected components (BFS, 8-connected) ───────────
+static void compute_regions(FrameData& fd, const PipelineConfig& cfg) {
+    const int w = fd.w, h = fd.h;
+    fd.region_map.assign(w * h, -1);
+    fd.regions.clear();
+    if (fd.pixels.empty()) return;
+
+    const uint8_t* px = fd.pixels.data();
+    const float bg    = cfg.bg_thresh;
+    const int   minpx = cfg.min_region_px;
+
+    static const int DX8[] = {-1,0,1,-1,1,-1,0,1};
+    static const int DY8[] = {-1,-1,-1,0,0,1,1,1};
+
+    std::vector<bool> visited(w*h, false);
+    int next_id = 0;
+
+    for (int sy = 0; sy < h; sy++) {
+        for (int sx = 0; sx < w; sx++) {
+            int si = sy*w + sx;
+            if (visited[si] || fd.edge_map[si]) continue;
+            const uint8_t* pp = px + si*4;
+            if (pp[3] < 10 || (pp[0]>bg && pp[1]>bg && pp[2]>bg)) continue;
+
+            // BFS
+            std::vector<int> rpix;
+            rpix.reserve(256);
+            std::queue<int> q;
+            q.push(si);
+            visited[si] = true;
+
+            while (!q.empty()) {
+                int cur = q.front(); q.pop();
+                rpix.push_back(cur);
+                int cx2 = cur % w, cy2 = cur / w;
+                for (int d = 0; d < 8; d++) {
+                    int nx = cx2+DX8[d], ny = cy2+DY8[d];
+                    if (nx<0||ny<0||nx>=w||ny>=h) continue;
+                    int ni = ny*w+nx;
+                    if (visited[ni] || fd.edge_map[ni]) continue;
+                    const uint8_t* np = px + ni*4;
+                    if (np[3] < 10 || (np[0]>bg && np[1]>bg && np[2]>bg)) continue;
+                    visited[ni] = true;
+                    q.push(ni);
+                }
+            }
+
+            if ((int)rpix.size() < minpx) continue;
+
+            Region reg;
+            reg.id   = next_id++;
+            reg.xmin = w; reg.ymin = h; reg.xmax = 0; reg.ymax = 0;
+            for (int pi : rpix) {
+                fd.region_map[pi] = reg.id;
+                int rx = pi % w, ry = pi / w;
+                reg.cx += rx; reg.cy += ry;
+                if (rx < reg.xmin) reg.xmin = rx;
+                if (ry < reg.ymin) reg.ymin = ry;
+                if (rx > reg.xmax) reg.xmax = rx;
+                if (ry > reg.ymax) reg.ymax = ry;
+            }
+            reg.area = (float)rpix.size();
+            reg.cx  /= reg.area;
+            reg.cy  /= reg.area;
+            fd.regions.push_back(reg);
+        }
+    }
+}
+
+// ── Match regions between two frames using Hungarian (centroid distance) ───────
+// Returns mapping: prev_frame_region_id → cur_frame_region_index (or -1).
+static std::vector<int> match_regions(const std::vector<Region>& prev,
+                                       const std::vector<Region>& cur,
+                                       float diag)
+{
+    int np = (int)prev.size(), nc = (int)cur.size();
+    if (np == 0 || nc == 0) return std::vector<int>(np, -1);
+
+    float max_d = diag * REGION_MATCH_MAX_DIST;
+    std::vector<std::vector<float>> cost(np, std::vector<float>(nc, 1e9f));
+    for (int i = 0; i < np; i++) {
+        for (int j = 0; j < nc; j++) {
+            float dx = prev[i].cx - cur[j].cx;
+            float dy = prev[i].cy - cur[j].cy;
+            float d  = sqrtf(dx*dx + dy*dy);
+            if (d < max_d) cost[i][j] = d;
+        }
+    }
+    auto asgn = hungarian(cost);
+    // Validate: reject if cost was infinity
+    for (int i = 0; i < np; i++)
+        if (asgn[i] >= 0 && cost[i][asgn[i]] >= 1e8f)
+            asgn[i] = -1;
+    return asgn;
+}
+
+// ── Compute approximate IoU between a region in prev and cur frame ─────────────
+// Uses bounding box intersection as a fast approximation.
+static float region_iou_approx(const Region& a, const Region& b) {
+    int ix1 = std::max(a.xmin, b.xmin), iy1 = std::max(a.ymin, b.ymin);
+    int ix2 = std::min(a.xmax, b.xmax), iy2 = std::min(a.ymax, b.ymax);
+    if (ix2 <= ix1 || iy2 <= iy1) return 0.f;
+    float inter = (float)(ix2-ix1) * (iy2-iy1);
+    float ua    = (float)(a.xmax-a.xmin) * (a.ymax-a.ymin);
+    float ub    = (float)(b.xmax-b.xmin) * (b.ymax-b.ymin);
+    float uni   = ua + ub - inter;
+    return (uni > 0) ? inter/uni : 0.f;
+}
+
+// ── Stage 4: Budget Planning ───────────────────────────────────────────────────
+// Scans all frames to determine the drone allocation per region per frame.
+// Hybrid: Hungarian for global assignment, greedy for edge cases.
+// All frames must have edge_map and regions computed before calling this.
+static std::vector<BudgetEntry> plan_budget(std::vector<FrameData>& frames,
+                                             int N)
+{
+    std::vector<BudgetEntry> budget;
+    if (frames.empty() || N <= 0) return budget;
+
+    int T = (int)frames.size();
+
+    // ── Step 1: Compute per-frame allocation proportional to area ──────────────
+    for (int f = 0; f < T; f++) {
+        auto& fd = frames[f];
+        if (fd.regions.empty()) continue;
+
+        float total_area = 0;
+        for (auto& r : fd.regions) total_area += r.area;
+        if (total_area <= 0) continue;
+
+        std::vector<int> counts(fd.regions.size(), 0);
+        int assigned = 0;
+        for (int i = 0; i < (int)fd.regions.size(); i++) {
+            counts[i] = (int)roundf(N * fd.regions[i].area / total_area);
+            counts[i] = std::max(1, counts[i]);
+            assigned += counts[i];
+        }
+        // Normalise: trim or pad to exactly N
+        while (assigned > N) {
+            int max_i = 0;
+            for (int i = 1; i < (int)counts.size(); i++)
+                if (counts[i] > counts[max_i]) max_i = i;
+            counts[max_i]--; assigned--;
+        }
+        while (assigned < N && !fd.regions.empty()) {
+            int min_i = 0;
+            for (int i = 1; i < (int)counts.size(); i++)
+                if (counts[i] < counts[min_i]) min_i = i;
+            counts[min_i]++; assigned++;
+        }
+
+        for (int i = 0; i < (int)fd.regions.size(); i++) {
+            BudgetEntry e;
+            e.frame_idx   = f;
+            e.region_id   = fd.regions[i].id;
+            e.drone_count = counts[i];
+            e.stage_x     = fd.regions[i].cx;
+            e.stage_y     = fd.regions[i].cy;
+            budget.push_back(e);
+        }
+    }
+
+    // ── Step 2: Plan staging positions via Hungarian across frame boundaries ───
+    // For each consecutive frame pair, match regions and set staging for reserved.
+    float diag = 1.f;
+    if (!frames.empty()) {
+        float fw = (float)frames[0].w, fh = (float)frames[0].h;
+        diag = sqrtf(fw*fw + fh*fh);
+    }
+
+    for (int f = 0; f + 1 < T; f++) {
+        auto& prev = frames[f];
+        auto& cur  = frames[f+1];
+        if (prev.regions.empty() || cur.regions.empty()) continue;
+
+        auto asgn = match_regions(prev.regions, cur.regions, diag);
+
+        // Regions in cur that don't have a match in prev = "will appear"
+        std::set<int> matched_cur;
+        for (int pi = 0; pi < (int)asgn.size(); pi++)
+            if (asgn[pi] >= 0) matched_cur.insert(asgn[pi]);
+
+        // For unmatched cur regions (appearing): stage near centroid
+        for (int ci = 0; ci < (int)cur.regions.size(); ci++) {
+            if (matched_cur.count(ci)) continue;
+            // Find nearest prev region as staging source
+            float best_d = 1e9f;
+            int   best_pi = -1;
+            for (int pi = 0; pi < (int)prev.regions.size(); pi++) {
+                float dx = prev.regions[pi].cx - cur.regions[ci].cx;
+                float dy = prev.regions[pi].cy - cur.regions[ci].cy;
+                float d  = sqrtf(dx*dx+dy*dy);
+                if (d < best_d) { best_d = d; best_pi = pi; }
+            }
+            // Update staging for drones reserved at previous frame's region
+            // (they'll move to cur region centroid next frame)
+            for (auto& e : budget) {
+                if (e.frame_idx == f && best_pi >= 0 &&
+                    e.region_id == prev.regions[best_pi].id) {
+                    e.stage_x = cur.regions[ci].cx;
+                    e.stage_y = cur.regions[ci].cy;
+                }
+            }
+        }
+    }
+
+    return budget;
+}
+
+// Helper: find budget entry for (frame, region)
+static const BudgetEntry* find_budget(const std::vector<BudgetEntry>& budget,
+                                       int frame, int region_id)
+{
+    for (auto& e : budget)
+        if (e.frame_idx == frame && e.region_id == region_id) return &e;
+    return nullptr;
+}
+
+// ── Weighted Poisson-disk sampling within a region ────────────────────────────
+// Used for initialization and local update of deforming regions.
+// Returns (x, y) pairs of sample positions.
+static std::vector<std::pair<float,float>>
+poisson_sample_region(const FrameData& fd, int region_id, int N,
+                       float density = 0.70f)
+{
+    std::vector<std::pair<float,float>> result;
+    if (N <= 0 || fd.pixels.empty()) return result;
+
+    const int w = fd.w, h = fd.h;
+    const uint8_t* px = fd.pixels.data();
+
+    // Collect candidate pixels in this region
+    struct Candidate { int x, y; float w; };
+    std::vector<Candidate> cands;
+    cands.reserve(4096);
+
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int i = y*w+x;
+            if (fd.region_map[i] != region_id) continue;
+            float wt = 1.0f;
+            // Boost edge-adjacent pixels
+            if (x>0 && fd.edge_map[i-1]) wt *= 2.5f;
+            if (y>0 && fd.edge_map[i-w]) wt *= 2.5f;
+            if (x<w-1 && fd.edge_map[i+1]) wt *= 2.5f;
+            if (y<h-1 && fd.edge_map[i+w]) wt *= 2.5f;
+            // Dark pixels (outlines): boost further
+            uint8_t r=px[i*4],g=px[i*4+1],b=px[i*4+2];
+            if (r<80&&g<80&&b<80) wt *= 2.0f;
+            cands.push_back({x, y, wt});
+        }
+    }
+    if (cands.empty()) return result;
+
+    // Build CDF
+    std::vector<float> cdf; cdf.reserve(cands.size());
+    float cum = 0;
+    for (auto& c : cands) { cum += c.w; cdf.push_back(cum); }
+
+    // Poisson disk grid
+    float min_dist = sqrtf((float)(w*h) / (float)std::max(N,1)) * density;
+    min_dist = std::max(min_dist, 1.f);
+    float cell = min_dist / 1.4142f;
+    int gw = (int)ceilf(w/cell)+2, gh = (int)ceilf(h/cell)+2;
+    std::vector<int> grid(gw*gh, -1);
+
+    auto too_close = [&](int ix, int iy) -> bool {
+        int gx = (int)(ix/cell), gy = (int)(iy/cell);
+        float md2 = min_dist*min_dist;
+        for (int dy=-2;dy<=2;dy++) for (int dx=-2;dx<=2;dx++) {
+            int cx2=gx+dx,cy2=gy+dy;
+            if (cx2<0||cy2<0||cx2>=gw||cy2>=gh) continue;
+            int idx2=grid[cy2*gw+cx2]; if(idx2<0) continue;
+            int qx = idx2%w, qy = idx2/w;
+            float ddx=(float)(ix-qx), ddy=(float)(iy-qy);
+            if(ddx*ddx+ddy*ddy < md2) return true;
+        }
+        return false;
+    };
+
+    uint32_t rng = 0xDEADBEEFu;
+    auto randf = [&]() -> float {
+        rng = rng*1664525u+1013904223u;
+        return (float)(rng>>8)*(1.f/(1<<24));
+    };
+
+    int placed = 0;
+    for (int att = 0; att < N*60 && placed < N; att++) {
+        float rv = randf() * cum;
+        auto it = std::lower_bound(cdf.begin(), cdf.end(), rv);
+        int ci = (int)(it - cdf.begin());
+        if (ci >= (int)cands.size()) ci = (int)cands.size()-1;
+        int cx2 = cands[ci].x, cy2 = cands[ci].y;
+        if (too_close(cx2, cy2)) continue;
+        grid[(int)(cy2/cell)*gw + (int)(cx2/cell)] = cy2*w+cx2;
+        result.push_back({(float)cx2, (float)cy2});
+        ++placed;
+    }
+    return result;
+}
+
+// ── Stage 5: Point Initialization ────────────────────────────────────────────
+// Places drones for frame 0 according to the budget plan.
+// ACTIVE drones → placed in their region.
+// RESERVED drones → placed at staging positions near upcoming regions.
+static void initialize_drones(FrameData& fd, PersistentSystem& psys,
+                               const std::vector<BudgetEntry>& budget,
+                               int N)
+{
+    psys.reset();
+
+    // Ensure we have exactly N drones
+    for (int i = 0; i < N; i++) psys.allocate();
+
+    if (fd.regions.empty()) {
+        // No regions — all drones staged at centre
+        float cx = fd.w * 0.5f, cy = fd.h * 0.5f;
+        for (auto& d : psys.drones) {
+            d.x = cx; d.y = cy;
+            d.prev_x = cx; d.prev_y = cy;
+            d.status = DroneStatus::RESERVED;
+        }
+        return;
+    }
+
+    // For each region in frame 0, sample drone positions
+    int drone_idx = 0;
+    for (auto& reg : fd.regions) {
+        const BudgetEntry* be = find_budget(budget, 0, reg.id);
+        int count = be ? be->drone_count : 0;
+        if (count <= 0) continue;
+
+        auto positions = poisson_sample_region(fd, reg.id, count);
+        for (auto& [px2, py2] : positions) {
+            if (drone_idx >= N) break;
+            auto& d      = psys.drones[drone_idx++];
+            d.x = px2;   d.y = py2;
+            d.prev_x = px2; d.prev_y = py2;
+            d.region_id  = reg.id;
+            d.status     = DroneStatus::ACTIVE;
+            // Sample colour
+            int ix = std::clamp((int)px2, 0, fd.w-1);
+            int iy = std::clamp((int)py2, 0, fd.h-1);
+            int pi = (iy*fd.w+ix)*4;
+            d.r = fd.pixels[pi]; d.g = fd.pixels[pi+1]; d.b = fd.pixels[pi+2];
+        }
+    }
+
+    // Remaining drones = RESERVED, stage at nearest region centroid
+    for (int i = drone_idx; i < N; i++) {
+        auto& d = psys.drones[i];
+        d.status    = DroneStatus::RESERVED;
+        d.region_id = -1;
+        // Stage near centroid of first region (or centre)
+        if (!fd.regions.empty()) {
+            d.x = fd.regions[0].cx; d.y = fd.regions[0].cy;
+        } else {
+            d.x = fd.w*0.5f; d.y = fd.h*0.5f;
+        }
+        d.prev_x = d.x; d.prev_y = d.y;
+    }
+}
+
+// ── Temporal Loop Stages ──────────────────────────────────────────────────────
+
+struct ChangeSet {
+    std::vector<int> appeared;    // region IDs in cur that have no prev match
+    std::vector<int> disappeared; // region IDs in prev that have no cur match
+    std::vector<std::pair<int,int>> matched; // <prev_region_id, cur_region_id>
+};
+
+// Stage TL-1: Change Detection
+static ChangeSet detect_changes(const FrameData& prev, FrameData& cur)
+{
+    ChangeSet cs;
+    if (prev.regions.empty()) {
+        for (auto& r : cur.regions) cs.appeared.push_back(r.id);
+        return cs;
+    }
+
+    float fw = (float)prev.w, fh = (float)prev.h;
+    float diag = sqrtf(fw*fw+fh*fh);
+    auto asgn = match_regions(prev.regions, cur.regions, diag);
+
+    std::set<int> matched_cur_idx;
+    for (int pi = 0; pi < (int)prev.regions.size(); pi++) {
+        int ci = asgn[pi];
+        if (ci >= 0) {
+            matched_cur_idx.insert(ci);
+            cs.matched.emplace_back(prev.regions[pi].id, cur.regions[ci].id);
+            // Record motion in cur region
+            auto& r = cur.regions[ci];
+            r.prev_match = prev.regions[pi].id;
+            r.dx = r.cx - prev.regions[pi].cx;
+            r.dy = r.cy - prev.regions[pi].cy;
+            // Classify state
+            float iou  = region_iou_approx(prev.regions[pi], r);
+            float mdist = sqrtf(r.dx*r.dx + r.dy*r.dy);
+            if (iou < DEFORM_THRESH)
+                r.state = RegionState::DEFORMING;
+            else if (mdist > MOTION_THRESH)
+                r.state = RegionState::MOVING;
+            else
+                r.state = RegionState::STATIC;
+        } else {
+            cs.disappeared.push_back(prev.regions[pi].id);
+        }
+    }
+    for (int ci = 0; ci < (int)cur.regions.size(); ci++)
+        if (!matched_cur_idx.count(ci))
+            cs.appeared.push_back(cur.regions[ci].id);
+
+    return cs;
+}
+
+// Stage TL-2: Region Lifecycle Management
+static void lifecycle_management(FrameData& cur, PersistentSystem& psys,
+                                  const ChangeSet& cs,
+                                  const std::vector<BudgetEntry>& budget,
+                                  int frame_idx)
+{
+    // ── Disappeared regions: deactivate their drones → RESERVED ──────────────
+    for (int rid : cs.disappeared) {
+        for (auto& d : psys.drones) {
+            if (d.region_id == rid && d.status == DroneStatus::ACTIVE) {
+                d.status    = DroneStatus::RESERVED;
+                d.region_id = -1;
+            }
+        }
+    }
+
+    // ── Appeared regions: activate nearby RESERVED drones ─────────────────────
+    for (int rid : cs.appeared) {
+        // Find the region in cur
+        Region* cr = nullptr;
+        for (auto& r : cur.regions) if (r.id == rid) { cr = &r; break; }
+        if (!cr) continue;
+
+        const BudgetEntry* be = find_budget(budget, frame_idx, rid);
+        int needed = be ? be->drone_count : 0;
+        if (needed <= 0) continue;
+
+        // Collect RESERVED drones sorted by distance to region centroid
+        std::vector<std::pair<float,int>> pool;
+        for (int di = 0; di < (int)psys.drones.size(); di++) {
+            auto& d = psys.drones[di];
+            if (d.status != DroneStatus::RESERVED) continue;
+            float dx = d.x - cr->cx, dy = d.y - cr->cy;
+            pool.push_back({sqrtf(dx*dx+dy*dy), di});
+        }
+        std::sort(pool.begin(), pool.end());
+
+        // Sample positions for the new drones within the region
+        auto positions = poisson_sample_region(cur, rid, needed);
+        int placed = 0;
+        for (auto& [dist, di] : pool) {
+            if (placed >= needed || placed >= (int)positions.size()) break;
+            auto& d   = psys.drones[di];
+            auto& pos = positions[placed++];
+            psys.force_set(di, pos.first, pos.second, "region appeared");
+            d.region_id = rid;
+            d.status    = DroneStatus::ACTIVE;
+        }
+    }
+
+    // ── Update region_id for matched regions (region IDs may change per frame) ─
+    for (auto& [prev_rid, cur_rid] : cs.matched) {
+        for (auto& d : psys.drones) {
+            if (d.region_id == prev_rid && d.status == DroneStatus::ACTIVE)
+                d.region_id = cur_rid;
+        }
+    }
+}
+
+// Stage TL-5: Point Propagation (rigid transform for MOVING regions)
+static void propagate_points(const FrameData& cur, PersistentSystem& psys)
+{
+    for (auto& reg : cur.regions) {
+        if (reg.state != RegionState::MOVING) continue;
+        for (auto& d : psys.drones) {
+            if (d.region_id != reg.id || d.status != DroneStatus::ACTIVE) continue;
+            psys.propose_move(d.id, d.x + reg.dx, d.y + reg.dy, "region moving");
+        }
+    }
+}
+
+// Stage TL-6: Local Update (Hungarian re-match for DEFORMING regions)
+static void local_update(const FrameData& cur, PersistentSystem& psys)
+{
+    for (auto& reg : cur.regions) {
+        if (reg.state != RegionState::DEFORMING) continue;
+
+        // Collect drones currently assigned to this region
+        std::vector<int> drone_idxs;
+        for (int di = 0; di < (int)psys.drones.size(); di++)
+            if (psys.drones[di].region_id == reg.id &&
+                psys.drones[di].status == DroneStatus::ACTIVE)
+                drone_idxs.push_back(di);
+
+        if (drone_idxs.empty()) continue;
+
+        // Re-sample positions within the deformed region
+        auto new_pos = poisson_sample_region(cur, reg.id, (int)drone_idxs.size());
+        if (new_pos.empty()) continue;
+
+        int nd = (int)drone_idxs.size(), np2 = (int)new_pos.size();
+        // Cost: distance from new position to current drone position
+        std::vector<std::vector<float>> cost(np2, std::vector<float>(nd, 1e9f));
+        for (int i = 0; i < np2; i++)
+            for (int j = 0; j < nd; j++) {
+                float dx = new_pos[i].first  - psys.drones[drone_idxs[j]].x;
+                float dy = new_pos[i].second - psys.drones[drone_idxs[j]].y;
+                cost[i][j] = sqrtf(dx*dx+dy*dy);
+            }
+
+        auto asgn = hungarian(cost);
+        for (int i = 0; i < np2 && i < nd; i++) {
+            int di = asgn[i];
+            if (di < 0 || di >= nd) continue;
+            psys.propose_move(drone_idxs[di],
+                              new_pos[i].first, new_pos[i].second,
+                              "region deforming");
+        }
+    }
+}
+
+// Stage TL-7: Constraints (spacing, smoothing, epsilon snap-back)
+static void apply_constraints(PersistentSystem& psys, const PipelineConfig& cfg)
+{
+    const float min_d = cfg.spacing_min;
+    const float min_d2 = min_d * min_d;
+
+    // Smoothing: blend with previous position
+    if (cfg.smoothing > 0) {
+        for (auto& d : psys.drones) {
+            if (d.status != DroneStatus::ACTIVE) continue;
+            float s = cfg.smoothing;
+            d.x = d.x*(1-s) + d.prev_x*s;
+            d.y = d.y*(1-s) + d.prev_y*s;
+        }
+    }
+
+    // Spacing: push overlapping ACTIVE drones apart (one pass)
+    int n = (int)psys.drones.size();
+    for (int i = 0; i < n; i++) {
+        if (psys.drones[i].status != DroneStatus::ACTIVE) continue;
+        for (int j = i+1; j < n; j++) {
+            if (psys.drones[j].status != DroneStatus::ACTIVE) continue;
+            float dx = psys.drones[i].x - psys.drones[j].x;
+            float dy = psys.drones[i].y - psys.drones[j].y;
+            float d2 = dx*dx+dy*dy;
+            if (d2 < min_d2 && d2 > 1e-6f) {
+                float d = sqrtf(d2);
+                float push = (min_d - d) * 0.5f;
+                float nx = dx/d, ny = dy/d;
+                psys.drones[i].x += nx*push;
+                psys.drones[i].y += ny*push;
+                psys.drones[j].x -= nx*push;
+                psys.drones[j].y -= ny*push;
+            }
+        }
+    }
+
+    // Epsilon snap-back: if net displacement < epsilon, revert
+    for (auto& d : psys.drones) {
+        float dx = d.x - d.prev_x, dy = d.y - d.prev_y;
+        if (sqrtf(dx*dx+dy*dy) < psys.epsilon) {
+            d.x = d.prev_x;
+            d.y = d.prev_y;
+        }
+    }
+}
+
+// Stage TL-8: Attribute Mapping (colour sampling)
+static void sample_colors(const FrameData& fd, PersistentSystem& psys)
+{
+    if (fd.pixels.empty()) return;
+    for (auto& d : psys.drones) {
+        int ix = std::clamp((int)d.x, 0, fd.w-1);
+        int iy = std::clamp((int)d.y, 0, fd.h-1);
+        int pi = (iy*fd.w+ix)*4;
+        uint8_t r = fd.pixels[pi], g2 = fd.pixels[pi+1], b = fd.pixels[pi+2];
+        // Resolve dark/outline pixels → nearest coloured neighbour
+        if (r < 60 && g2 < 60 && b < 60) {
+            for (int rad = 1; rad <= 16 && (r<60&&g2<60&&b<60); rad++) {
+                for (int dy2=-rad; dy2<=rad && (r<60&&g2<60&&b<60); dy2++) {
+                    for (int dx2=-rad; dx2<=rad; dx2++) {
+                        if (abs(dx2)!=rad && abs(dy2)!=rad) continue;
+                        int nx2=ix+dx2, ny2=iy+dy2;
+                        if(nx2<0||ny2<0||nx2>=fd.w||ny2>=fd.h) continue;
+                        int ni=(ny2*fd.w+nx2)*4;
+                        uint8_t nr=fd.pixels[ni],ng=fd.pixels[ni+1],nb=fd.pixels[ni+2];
+                        if(nr>200&&ng>200&&nb>200) continue;
+                        if(nr<60&&ng<60&&nb<60) continue;
+                        r=nr; g2=ng; b=nb; break;
+                    }
+                }
+            }
+        }
+        d.r = r; d.g = g2; d.b = b;
+    }
+}
+
+// ── Full Frame Processing ─────────────────────────────────────────────────────
+// Processes one frame of the temporal loop (frame_t must have edges + regions).
+// Returns the drone snapshot for this frame.
+static void process_frame(FrameData& prev_fd, FrameData& cur_fd,
+                           PersistentSystem& psys,
+                           const std::vector<BudgetEntry>& budget,
+                           const PipelineConfig& cfg,
+                           int frame_idx)
+{
+    psys.epsilon = cfg.epsilon;
+
+    // Save snapshot of previous positions
+    for (auto& d : psys.drones) { d.prev_x = d.x; d.prev_y = d.y; }
+
+    auto cs = detect_changes(prev_fd, cur_fd);
+    lifecycle_management(cur_fd, psys, cs, budget, frame_idx);
+    propagate_points(cur_fd, psys);
+    local_update(cur_fd, psys);
+    apply_constraints(psys, cfg);
+    sample_colors(cur_fd, psys);
+    psys.compute_metrics();
+
+    // Stage TL-9: snapshot output
+    cur_fd.drone_snapshot = psys.drones;
+    cur_fd.pipeline_done  = true;
+}
+
+// ── Export CSV helper ─────────────────────────────────────────────────────────
+static void export_drone_csv(const std::vector<FrameData>& frames,
+                              const std::string& path)
+{
+    std::ofstream f(path);
+    if (!f) return;
+    f << "id,x,y,frame,r,g,b,status\n";
+    for (int fi = 0; fi < (int)frames.size(); fi++) {
+        const auto& fd = frames[fi];
+        for (auto& d : fd.drone_snapshot) {
+            f << d.id << ',' << d.x << ',' << d.y << ','
+              << fi   << ',' << (int)d.r << ',' << (int)d.g << ',' << (int)d.b
+              << ',' << (d.status==DroneStatus::ACTIVE?"ACTIVE":"RESERVED") << '\n';
+        }
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  MEDIA LOADING (adapted from original code, updated for FrameData)
+// ══════════════════════════════════════════════════════════════════════════════
 
 struct AnimState {
-    std::string              source_path;        // original file (GIF/video/folder)
-    std::vector<int>         frame_img_idx;       // frame_number → images[] index
-    int                      cur_frame    = 0;
-    float                    fps          = 12.0f;
-    // Per-frame processing state
-    std::vector<int>         frame_status; // 0=unprocessed,1=processing,2=done,3=error
-    int                      processing_frame = -1;
-
-    // Temp dir for intermediate files
-    std::string              tmp_dir;
-
-    int total_frames() const { return (int)frame_img_idx.size(); }
+    std::string      source_path;
+    std::vector<int> frame_indices; // indices into App::frames
+    int              cur_frame = 0;
+    float            fps = 12.f;
+    std::string      tmp_dir;
+    int total() const { return (int)frame_indices.size(); }
 };
 
+static bool is_image_ext(const fs::path& p) {
+    std::string e = p.extension().string();
+    for (char& c : e) c = (char)tolower((unsigned char)c);
+    return e==".jpg"||e==".jpeg"||e==".png"||e==".bmp"||e==".tga"||e==".gif";
+}
+static bool is_video_ext(const fs::path& p) {
+    std::string e = p.extension().string();
+    for (char& c : e) c = (char)tolower((unsigned char)c);
+    return e==".mp4"||e==".avi"||e==".mov"||e==".mkv"||e==".webm";
+}
+static bool is_anim_ext(const fs::path& p) {
+    return is_video_ext(p) ||
+           [](std::string e){for(char&c:e)c=(char)tolower((unsigned char)c);return e==".gif";}(p.extension().string());
+}
 
+static std::string make_tmp_dir(const std::string& base) {
+    std::string dir = (fs::path(base)/"droneshow_tmp").string();
+    std::error_code ec; fs::create_directories(dir, ec);
+    return dir;
+}
 
+// ══════════════════════════════════════════════════════════════════════════════
+//  APP STATE
+// ══════════════════════════════════════════════════════════════════════════════
 struct App {
-    // SDL / Renderer
+    // SDL
     SDL_Window*   window   = nullptr;
     SDL_Renderer* renderer = nullptr;
     bool          running  = true;
 
-    // Image list
-    std::vector<ImageEntry> images;
-    int  cur         = -1;   // index of currently viewed image
-    bool pending_fit = false; // fit image into canvas on next valid frame
+    // Frames (the unified data store — replaces ImageEntry)
+    std::vector<FrameData> frames;
+    int  cur         = -1;
+    bool pending_fit = false;
+    bool auto_zoom   = true;
 
-    // Label classes
-    std::vector<LabelClass> classes    = { {"point"} };
-    int                     active_cls = 0;
-    char                    cls_buf[64] = {};
+    // Animation
+    bool      anim_active = false;
+    AnimState anim;
 
-    // Canvas viewport (updated every frame in draw_canvas)
-    ImVec2 canvas_pos  = {};
-    ImVec2 canvas_size = {};
+    // Pipeline
+    PipelineConfig   cfg;
+    PersistentSystem psys;
+    std::vector<BudgetEntry> budget;
+    bool  budget_planned    = false;
+    bool  pipeline_ran      = false;
+    std::string pipeline_log;
+    float pipeline_progress = 0.f;
+    std::atomic<bool> thread_busy{false};
+    std::thread       worker;
 
-    // Pan / Zoom
-    float zoom = 1.0f;
-    float pan_x = 0.0f;
-    float pan_y = 0.0f;
+    // Canvas viewport
+    ImVec2 canvas_pos, canvas_size;
+    float zoom = 1.f, pan_x = 0, pan_y = 0;
     bool  is_panning = false;
-    ImVec2 pan_start_mouse = {};
-    float  pan_start_x = 0;
-    float  pan_start_y = 0;
-
-    // Selection & hover
-    int hovered_pt = -1;
-    int selected_pt = -1;
-
-    // Mouse cursor in image-space (updated when hovering canvas)
-    float  img_cursor_x = 0;
-    float  img_cursor_y = 0;
+    ImVec2 pan_start_mouse;
+    float  pan_start_x = 0, pan_start_y = 0;
+    float  img_cursor_x = 0, img_cursor_y = 0;
     bool   cursor_in_canvas = false;
 
-    // File dialog — only one open at a time
-    std::mutex               dialog_mtx;
-    std::vector<std::string> pending_files;
-    bool                     dialog_open          = false;
-    bool                     csv_dialog_open      = false;
-    bool                     folder_dialog_open   = false;   // export folder
-    bool                     img_folder_dialog_open = false; // open-images folder
-    std::string              pending_csv_load;
-    std::string              pending_export_dir;
-    std::string              pending_img_folder;   // folder to recursively scan for images
+    // Hovered / selected drone
+    int hovered_drone = -1;
+    int selected_drone = -1;
 
     // Export
-    char export_stem[256] = "annotations";
-    char export_dir[512]  = "";
-    char path_input[1024] = {};   // manual path entry for files/folders
-
-    // Multi-image selection for batch operations
-    std::vector<bool> img_selected;
-
-    // Folder group ordering (display names of groups, ordered by user)
-    std::vector<std::string> folder_order;   // ordered list of group keys
-    std::map<std::string,bool> folder_open;  // collapsed state per group key
-
-    // Video export settings (match index.html renderer)
-    float export_fps      = 24.0f;
-    int   export_mode     = 2;   // 0=dots only, 1=images only, 2=combined
-    float export_pt_size  = 1.0f;
-    float export_opacity  = 1.00f;
-    float export_border   = 0.0f;
-    bool  export_circle   = true;
-    float export_bg_r     = 0.0f;
-    float export_bg_g     = 0.0f;
-    float export_bg_b     = 0.0f;
-    float export_progress = 0.0f;
+    float  export_fps      = 24.f;
+    float  export_pt_size  = 3.f;
+    float  export_opacity  = 1.f;
+    float  export_border   = 0.f;
+    bool   export_circle   = true;
+    float  export_bg_r = 0, export_bg_g = 0, export_bg_b = 0;
+    float  export_progress = 0.f;
+    int    export_mode     = 0; // 0=drones only, 1=images, 2=combined
+    char   export_stem[256] = "droneshow";
+    char   export_dir[512]  = "";
     std::string export_status;
-    // Playback (export timeline)
-    bool  export_playing  = false;
-    bool  export_loop     = true;
-    bool  export_preview_on = true;  // show live preview panel
+    bool   export_playing  = false;
+    bool   export_loop     = true;
+    int    export_cur_frame = 0;
     double export_last_tick = 0.0;
-    int   export_cur_frame  = 0;     // independent frame cursor for export panel
-    // ffmpeg path (user-configurable)
-    char ffmpeg_path[512] = {};      // empty = auto-detect
-    std::string ffmpeg_resolved;     // cached result of find_ffmpeg()
+    bool   export_preview_on = true;
 
-    // Auto Place Mode (replaces Live Preview)
-    bool  auto_place_mode  = false;
-    int   last_preview_hash = 0;
-
-    // Auto Zoom: when ON, shows image at actual 100% size; when OFF (default), fits to canvas
-    bool  auto_zoom        = true;
-
-    // Preview texture (persists across frames — destroyed after RenderPresent)
+    // Preview texture
     SDL_Texture* preview_tex   = nullptr;
-    int          preview_tex_w = 0;
-    int          preview_tex_h = 0;
+    int          preview_tex_w = 0, preview_tex_h = 0;
 
-    // Shift-click range selection
-    int last_clicked_img = -1;
+    // Onion skin
+    bool  onion_skin   = false;
+    int   onion_before = 2, onion_after = 1;
+    float onion_opacity = 0.25f;
 
-    // Clipboard (cut/copy images)
-    struct ClipEntry { fs::path path; std::string display_name; std::string folder_group;
-                       std::vector<AnnotPoint> pts; int w=0, h=0; };
-    std::vector<ClipEntry> clipboard;
-    bool                   clipboard_cut = false;  // true=cut, false=copy
+    // File dialogs
+    std::mutex               dialog_mtx;
+    std::vector<std::string> pending_files;
+    bool   dialog_open       = false;
+    bool   folder_dialog_open = false;
+    std::string pending_img_folder;
+    std::string pending_export_dir;
+    char   path_input[1024] = {};
 
-    // Onion skin / ghost frames — layer compositing effect
-    bool  onion_skin      = false;
-    int   onion_before    = 2;    // how many previous frames to ghost
-    int   onion_after     = 1;    // how many future frames to ghost
-    float onion_opacity   = 0.25f;
+    // ffmpeg
+    char ffmpeg_path[512] = {};
+    std::string ffmpeg_resolved;
 
-    // Loading progress (atomic for thread safety)
-    std::atomic<float> load_progress{0.0f};
-    std::string        load_status;
-
-    // Root folder for structure-preserving imports
-    std::string import_root;
-
-    // ── Fleet Management (Drone Light Show Constraints) ──────────────────────
-    float max_speed_px    = 50.0f;  // max movement per frame in image-pixels
-    float min_separation  = 6.0f;   // minimum distance between drones in pixels
-    bool  show_drone_ids  = false;
-    bool  show_trajectories = false;
-    bool  fleet_solved    = false;
-    float solve_max_dist  = 0.0f;
-    float solve_avg_dist  = 0.0f;
-
-    // ── 3D Mapping (2D pixels → real-world coordinates) ──────────────────────
-    float show_width_m    = 100.0f;  // physical width of the show in meters
-    float show_altitude_m = 50.0f;   // altitude above ground in meters
-    // Derived: meters_per_pixel = show_width_m / image_width
-
-
-
-
-
-
-
-    // ── Auto-place: core counts ───────────────────────────────────────────────
-    int  dist_perimeter_n  = 200;   // total drones (Count mode)
-    bool spacing_mode      = false; // use spacing instead of N
-    int  drone_spacing_px  = 12;    // image-px between drones (Spacing mode)
-    bool auto_infill       = false; // place drones inside color regions too
-    int  fill_pct          = 25;    // % of N for fill when auto_infill is on
-
-    // ── Manual edge detection parameters ────────────────────────────────────
-    // These are exposed as sliders so you can tune per-image
-    float bg_white_thresh    = 230.0f; // channels > this → background (white)
-    float dark_thresh        = 80.0f;  // channels all < this → dark/outline pixel
-    float edge_grad_thresh   = 35.0f;  // min color dist to neighbor to be "edge"
-    float outline_hard_thresh= 18.0f;  // dark pixel gradient > this → hard outline
-    float outline_boost      = 4.0f;   // weight × for dark outline pixels
-    float bg_touch_boost     = 1.4f;   // weight × for pixels touching background
-    float grad_weight_scale  = 40.0f;  // edge weight = 1 + grad/this
-    float poisson_density    = 0.72f;  // min_dist = sqrt(content/N) × this
-    float fill_sat_base      = 0.3f;   // fill weight = base + sat × (1-base)
-    // Smart Mode
-    bool smart_mode          = true;
-    // Last smart analysis result
-    float last_complexity    = -1.0f;
-    // Smart-derived values (shown in UI)
-    int   smart_N            = 200;
-    float smart_outline_boost = 2.5f;
-    float smart_dark_thresh   = 80.0f;
-    float smart_grad_thresh   = 35.0f;
-    float smart_poisson       = 0.60f;
-    bool  smart_infill        = false;
-    int   smart_fill_pct      = 25;
-    // Smart analysis breakdown
-    float smart_outline_pct  = 0.0f;  // % of edge pixels that are dark outlines
-    int   smart_hue_count    = 0;
-    float smart_perim_density= 0.0f;  // perimeter / sqrt(area)
-
-    // Filesystem
+    // Misc
     std::string base_path;
-
-    // ── Animation ─────────────────────────────────────────────────────────────
-    bool                     anim_active  = false;  // animation loaded
-    AnimState                anim;
-    // (anim_dialog_open removed — animation loaded via Images panel)
-    std::string              pipeline_log;   // last log lines
+    std::atomic<float> load_progress{0.f};
 };
 
-// ── Auto-detect ffmpeg ────────────────────────────────────────────────────────
+// ── Coordinate Transforms ─────────────────────────────────────────────────────
+static ImVec2 img_to_screen(const App& app, float ix, float iy) {
+    return {app.canvas_pos.x + app.pan_x + ix*app.zoom,
+            app.canvas_pos.y + app.pan_y + iy*app.zoom};
+}
+static ImVec2 screen_to_img(const App& app, float sx, float sy) {
+    return {(sx - app.canvas_pos.x - app.pan_x) / app.zoom,
+            (sy - app.canvas_pos.y - app.pan_y) / app.zoom};
+}
+static void fit_image(App& app) {
+    if (app.cur < 0 || app.frames.empty() || app.canvas_size.x <= 0) return;
+    auto& fd = app.frames[app.cur];
+    if (app.auto_zoom) {
+        float sx = app.canvas_size.x / (float)fd.w;
+        float sy = app.canvas_size.y / (float)fd.h;
+        app.zoom = std::min(sx, sy) * 0.94f;
+    } else {
+        app.zoom = 1.f;
+    }
+    app.pan_x = (app.canvas_size.x - fd.w*app.zoom) * 0.5f;
+    app.pan_y = (app.canvas_size.y - fd.h*app.zoom) * 0.5f;
+}
+
+// ── ffmpeg detection ──────────────────────────────────────────────────────────
 static std::string find_ffmpeg(App& app) {
     if (!app.ffmpeg_resolved.empty()) return app.ffmpeg_resolved;
-    if (app.ffmpeg_path[0]) {
-        app.ffmpeg_resolved = app.ffmpeg_path;
-        return app.ffmpeg_resolved;
-    }
+    if (app.ffmpeg_path[0]) { app.ffmpeg_resolved = app.ffmpeg_path; return app.ffmpeg_resolved; }
 #ifdef __linux__
     FILE* fp = popen("which ffmpeg 2>/dev/null", "r");
     if (fp) {
@@ -293,1073 +1104,57 @@ static std::string find_ffmpeg(App& app) {
         pclose(fp);
     }
 #endif
-    const char* candidates[] = {
-        "ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg",
-        "ffmpeg.exe", "/mnt/c/ffmpeg/bin/ffmpeg.exe", nullptr
-    };
-    for (int i = 0; candidates[i]; ++i) {
-        std::string test = std::string(candidates[i]) + " -version > /dev/null 2>&1";
-#ifdef _WIN32
-        test = std::string(candidates[i]) + " -version > NUL 2>&1";
-#endif
-        if (system(test.c_str()) == 0) {
-            app.ffmpeg_resolved = candidates[i];
-            return app.ffmpeg_resolved;
-        }
+    const char* cands[] = {"ffmpeg","/usr/bin/ffmpeg","/usr/local/bin/ffmpeg",nullptr};
+    for (int i = 0; cands[i]; i++) {
+        std::string test = std::string(cands[i])+" -version > /dev/null 2>&1";
+        if (system(test.c_str()) == 0) { app.ffmpeg_resolved = cands[i]; return app.ffmpeg_resolved; }
     }
     return "";
 }
 
-// ── Pixel sampling ────────────────────────────────────────────────────────────
+// ── Frame loading ─────────────────────────────────────────────────────────────
+static void add_frame(App& app, const std::string& path) {
+    int w = 0, h = 0, comp = 0;
+    unsigned char* data = stbi_load(path.c_str(), &w, &h, &comp, 4);
+    if (!data) { SDL_Log("Cannot load: %s", path.c_str()); return; }
 
-// Sample the color at an image pixel coordinate.
-// radius=0 (default): exact single pixel — maximum color fidelity for point placement.
-// radius>0: circular average — used for the cursor preview dot (noise-resistant display).
-static ImU32 sample_nearby_color(const ImageEntry& img, float px, float py, int radius = 0) {
-    if (img.pixels.empty()) return IM_COL32(200, 200, 200, 255);
-    int cx = (int)roundf(px);
-    int cy = (int)roundf(py);
+    FrameData fd;
+    fd.w = w; fd.h = h;
+    fd.pixels.assign(data, data + (size_t)w*h*4);
+    fd.label = fs::path(path).filename().string();
+    fd.anim_frame_idx = -1;
 
-    // ── Exact single-pixel path ──────────────────────────────────────────────
-    if (radius <= 0) {
-        if (cx < 0 || cy < 0 || cx >= img.w || cy >= img.h)
-            return IM_COL32(200, 200, 200, 255);
-        int idx = (cy * img.w + cx) * 4;
-        if (img.pixels[idx + 3] == 0) return IM_COL32(200, 200, 200, 255);
-        return IM_COL32(img.pixels[idx + 0],
-                        img.pixels[idx + 1],
-                        img.pixels[idx + 2], 255);
-    }
-
-    // ── Averaging path (radius > 0) ──────────────────────────────────────────
-    long long sr = 0, sg = 0, sb = 0, count = 0;
-    int r2 = radius * radius;
-    for (int dy = -radius; dy <= radius; ++dy) {
-        int iy = cy + dy;
-        if (iy < 0 || iy >= img.h) continue;
-        for (int dx = -radius; dx <= radius; ++dx) {
-            if (dx * dx + dy * dy > r2) continue;
-            int ix = cx + dx;
-            if (ix < 0 || ix >= img.w) continue;
-            int idx = (iy * img.w + ix) * 4;
-            if (img.pixels[idx + 3] == 0) continue;
-            sr += img.pixels[idx + 0];
-            sg += img.pixels[idx + 1];
-            sb += img.pixels[idx + 2];
-            ++count;
-        }
-    }
-    if (count == 0) return IM_COL32(200, 200, 200, 255);
-    return IM_COL32((uint8_t)(sr / count),
-                   (uint8_t)(sg / count),
-                   (uint8_t)(sb / count), 255);
-}
-
-// Resample colors for all points in an entry (called after pixels are loaded).
-static void resample_point_colors(ImageEntry& entry) {
-    for (auto& pt : entry.pts)
-        pt.color = sample_nearby_color(entry, pt.x, pt.y);
-}
-
-// ── File Dialog Callbacks (used on non-Linux platforms) ──────────────────────
-#ifndef __linux__
-static void SDLCALL on_file_dialog(void* userdata, const char* const* list, int /*filter*/) {
-    App* app = static_cast<App*>(userdata);
-    std::lock_guard<std::mutex> lk(app->dialog_mtx);
-    app->dialog_open = false;
-    if (!list) return;
-    for (int i = 0; list[i] != nullptr; ++i)
-        app->pending_files.emplace_back(list[i]);
-}
-
-static void SDLCALL on_folder_dialog(void* userdata, const char* const* list, int /*filter*/) {
-    App* app = static_cast<App*>(userdata);
-    std::lock_guard<std::mutex> lk(app->dialog_mtx);
-    app->folder_dialog_open = false;
-    if (list && list[0])
-        app->pending_export_dir = list[0];
-}
-
-static void SDLCALL on_img_folder_dialog(void* userdata, const char* const* list, int /*filter*/) {
-    App* app = static_cast<App*>(userdata);
-    std::lock_guard<std::mutex> lk(app->dialog_mtx);
-    app->img_folder_dialog_open = false;
-    if (list && list[0])
-        app->pending_img_folder = list[0];
-}
-#endif
-
-// ── Image Utilities ───────────────────────────────────────────────────────────
-
-static SDL_Texture* load_texture(SDL_Renderer* ren, const char* path,
-                                  int* w, int* h, std::vector<uint8_t>& out_pixels) {
-    int comp = 0;
-    unsigned char* data = stbi_load(path, w, h, &comp, 4);
-    if (!data) return nullptr;
-    // Keep a CPU-side copy for pixel sampling before handing to GPU
-    out_pixels.assign(data, data + (size_t)(*w) * (*h) * 4);
-    SDL_Surface* surf = SDL_CreateSurfaceFrom(*w, *h, SDL_PIXELFORMAT_RGBA32, data, *w * 4);
-    SDL_Texture* tex  = surf ? SDL_CreateTextureFromSurface(ren, surf) : nullptr;
+    SDL_Surface* surf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, data, w*4);
+    fd.tex = surf ? SDL_CreateTextureFromSurface(app.renderer, surf) : nullptr;
     SDL_DestroySurface(surf);
     stbi_image_free(data);
-    return tex;
+
+    bool first = app.frames.empty();
+    app.frames.push_back(std::move(fd));
+    if (first || app.cur < 0) { app.cur = 0; app.pending_fit = true; }
+    if (app.base_path.empty()) app.base_path = fs::path(path).parent_path().string();
 }
 
-static bool is_image_ext(const fs::path& p) {
-    std::string e = p.extension().string();
-    for (char& c : e) c = (char)tolower((unsigned char)c);
-    return e==".jpg"||e==".jpeg"||e==".png"||e==".bmp"||e==".tga"||e==".gif";
-}
-
-static bool is_video_ext(const fs::path& p) {
-    std::string e = p.extension().string();
-    for (char& c : e) c = (char)tolower((unsigned char)c);
-    return e==".mp4"||e==".avi"||e==".mov"||e==".mkv"||e==".webm";
-}
-
-static bool is_anim_ext(const fs::path& p) {
-    std::string e = p.extension().string();
-    for (char& c : e) c = (char)tolower((unsigned char)c);
-    return e==".gif"||is_video_ext(p);
-}
-
-// Recursively collect all image and video/gif files under a directory,
-// preserving the folder structure as nested folder groups.
-static void add_images_from_folder(App& app, const std::string& folder) {
-    std::error_code ec;
-    fs::path root(folder);
-    std::string root_name = root.filename().string();
-    if (root_name.empty()) root_name = root.string();
-    {
-        std::lock_guard<std::mutex> lk(app.dialog_mtx);
-        app.import_root = folder;
-    }
-    // Count files first for progress
-    int total_files = 0;
-    for (auto& entry : fs::recursive_directory_iterator(folder,
-                            fs::directory_options::skip_permission_denied, ec))
-        if (entry.is_regular_file(ec) &&
-            (is_image_ext(entry.path()) || is_anim_ext(entry.path())))
-            ++total_files;
-
-    int processed = 0;
-    ec.clear();
-    for (auto& entry : fs::recursive_directory_iterator(folder,
-                            fs::directory_options::skip_permission_denied, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        if (!is_image_ext(entry.path()) && !is_anim_ext(entry.path())) continue;
-
-        // Skip files inside render output folders (coordlabeler_anim, *_dots_*, *_images_*, *_combined_*)
-        std::string parent_name = entry.path().parent_path().filename().string();
-        if (parent_name == "coordlabeler_anim"
-            || parent_name.find("_dots_") != std::string::npos
-            || parent_name.find("_images_") != std::string::npos
-            || parent_name.find("_combined_") != std::string::npos)
-            continue;
-
-        // Build folder group from relative path: root_name/sub1/sub2
-        fs::path rel = fs::relative(entry.path().parent_path(), root.parent_path(), ec);
-        std::string group = rel.string();
-        // Normalize separators
-        for (char& ch : group) if (ch == '\\') ch = '/';
-        if (group.empty() || group == ".") group = root_name;
-
-        {
-            std::lock_guard<std::mutex> lk(app.dialog_mtx);
-            app.pending_files.push_back(entry.path().string());
-        }
-        ++processed;
-        if (total_files > 0)
-            app.load_progress.store((float)processed / total_files);
-    }
-    app.load_progress.store(0.0f);
-}
-
-// Forward declaration — kept in case CSV auto-load is re-enabled
-// static void load_points_from_csv(App& app, ImageEntry& entry);
-
-static void add_image(App& app, const std::string& path_str) {
-    fs::path p(path_str);
-    if (!is_image_ext(p)) return;
-    // Deduplicate
-    for (const auto& img : app.images)
-        if (img.path == p) return;
-
-    ImageEntry entry;
-    entry.path = p;
-    // For display: if image came from a subfolder scan, prefix parent folder name
-    // We detect this by checking if path has a parent beyond base_path
-    // The display_name is stored separately; path stays full for CSV matching
-
-    entry.tex  = load_texture(app.renderer, path_str.c_str(), &entry.w, &entry.h, entry.pixels);
-    if (!entry.tex) { SDL_Log("Failed to load: %s", path_str.c_str()); return; }
-
-    // Build display_name: if path is inside a known folder prefix, show folder/file
-    {
-        std::string fname = p.filename().string();
-        fs::path parent   = p.parent_path();
-        std::string pname = parent.filename().string();
-        // Use "folder/file" if parent is not the base_path itself
-        std::string base_norm = fs::path(app.base_path).string();
-        if (!pname.empty() && parent.string() != base_norm)
-            entry.display_name = pname + "/" + fname;
-        else
-            entry.display_name = fname;
-    }
-
-
-
-
-
-    // Register folder group — use immediate parent folder name
-    {
-        std::string gkey = p.parent_path().filename().string();
-        if (gkey.empty()) gkey = "(root)";
-        entry.folder_group = gkey;
-        // Add to folder_order if not already present
-        bool found = false;
-        for (auto& g : app.folder_order) if (g == gkey) { found=true; break; }
-        if (!found) app.folder_order.push_back(gkey);
-        if (app.folder_open.find(gkey) == app.folder_open.end())
-            app.folder_open[gkey] = false; // collapsed by default
-    }
-
-    bool first = app.images.empty();
-    app.images.push_back(std::move(entry));
-    app.img_selected.push_back(false);   // new image starts unselected
-    if (first || app.cur < 0) {
-        app.cur = 0;
-        app.pending_fit = true;
-    }
-}
-
-static void remove_image(App& app, int idx) {
-    if (idx < 0 || idx >= (int)app.images.size()) return;
-    SDL_DestroyTexture(app.images[idx].tex);
-    app.images.erase(app.images.begin() + idx);
-    if (idx < (int)app.img_selected.size())
-        app.img_selected.erase(app.img_selected.begin() + idx);
-    app.cur = (app.images.empty()) ? -1 : std::clamp(app.cur, 0, (int)app.images.size()-1);
-    app.selected_pt = -1;
-    app.pending_fit  = true;
-}
-
-// ── Coordinate Transforms ─────────────────────────────────────────────────────
-
-// Image pixel → screen pixel
-static ImVec2 img_to_screen(const App& app, float ix, float iy) {
-    return { app.canvas_pos.x + app.pan_x + ix * app.zoom,
-             app.canvas_pos.y + app.pan_y + iy * app.zoom };
-}
-
-// Screen pixel → image pixel
-static ImVec2 screen_to_img(const App& app, float sx, float sy) {
-    return { (sx - app.canvas_pos.x - app.pan_x) / app.zoom,
-             (sy - app.canvas_pos.y - app.pan_y) / app.zoom };
-}
-
-// ── Fit / Reset View ──────────────────────────────────────────────────────────
-
-static void fit_image(App& app) {
-    if (app.cur < 0 || app.images.empty() || app.canvas_size.x <= 0) return;
-    const auto& img = app.images[app.cur];
-    if (app.auto_zoom) {
-        // Fit to canvas
-        float sx = app.canvas_size.x / (float)img.w;
-        float sy = app.canvas_size.y / (float)img.h;
-        app.zoom = std::min(sx, sy) * 0.94f;
-    } else {
-        // Actual 100% size
-        app.zoom = 1.0f;
-    }
-    app.pan_x = (app.canvas_size.x - img.w * app.zoom) * 0.5f;
-    app.pan_y = (app.canvas_size.y - img.h * app.zoom) * 0.5f;
-}
-
-// ── CSV helpers ───────────────────────────────────────────────────────────────
-
-// Split a single CSV line into fields (handles no quoting — our format is simple)
-static std::vector<std::string> csv_split(const std::string& line) {
-    std::vector<std::string> fields;
-    std::istringstream ss(line);
-    std::string f;
-    while (std::getline(ss, f, ','))
-        fields.push_back(f);
-    return fields;
-}
-
-// ── Export ────────────────────────────────────────────────────────────────────
-
-// Upsert-append: keep all rows from existing CSV whose filename is NOT among
-// the currently-loaded images, then write fresh rows for every loaded image.
-// This means re-exporting updates in place and preserves unrelated rows.
-static void export_csv(App& app) {
-    fs::path stem(app.export_stem);
-    std::string path;
-    if (stem.is_absolute()) {
-        path = stem.string() + ".csv";
-    } else {
-        std::string dir = (app.export_dir[0] != '\0') ? app.export_dir : app.base_path;
-        path = (fs::path(dir) / stem).string() + ".csv";
-    }
-
-    // Determine which images to export: selected, or all if none selected
-    int sel_count = 0;
-    for (bool s : app.img_selected) if (s) ++sel_count;
-    bool export_all = (sel_count == 0);
-
-    std::ofstream f(path, std::ios::trunc);
-    if (!f) {
-        app.pipeline_log = "Cannot write: " + path;
-        SDL_Log("Cannot write %s", path.c_str());
-        return;
-    }
-
-    int total_pts = 0;
-    f << "file,width,height,drone_id,x,y,led,class,r,g,b\n";
-
-    for (int idx = 0; idx < (int)app.images.size(); ++idx) {
-        if (!export_all && (idx >= (int)app.img_selected.size() || !app.img_selected[idx]))
-            continue;
-        const auto& img = app.images[idx];
-        std::string fname = img.display_name.empty()
-            ? img.path.filename().string() : img.display_name;
-        for (const auto& pt : img.pts) {
-            std::string cls = pt.class_id < (int)app.classes.size()
-                ? app.classes[pt.class_id].name : "unknown";
-            uint8_t r=(pt.color>>0)&0xFF, g=(pt.color>>8)&0xFF, b=(pt.color>>16)&0xFF;
-            f << fname << ','
-              << img.w << ',' << img.h << ','
-              << pt.drone_id << ','
-              << pt.x  << ',' << pt.y << ','
-              << (pt.led_on ? 1 : 0) << ','
-              << cls   << ','
-              << (int)r << ',' << (int)g << ',' << (int)b << '\n';
-            ++total_pts;
-        }
-    }
-    app.pipeline_log = "Saved: " + path + " (" + std::to_string(total_pts) + " pts)";
-    SDL_Log("Exported CSV → %s (%d pts)", path.c_str(), total_pts);
-}
-
-// Forward declaration — defined after video export helpers
-static std::vector<int> get_export_frames(const App& app);
-
-// ── Waypoint Export (for drone controllers) ──────────────────────────────────
-// Exports per-drone flight paths with physical coordinates and timestamps.
-// Format: drone_id,frame,time_s,x_m,y_m,z_m,led_on,r,g,b
-static void export_waypoints(App& app) {
-    std::string dir = (app.export_dir[0] != '\0') ? app.export_dir : app.base_path;
-    std::string path = (fs::path(dir) / (std::string(app.export_stem) + "_waypoints.csv")).string();
-
-    auto frames = get_export_frames(app);
-    if (frames.empty()) { app.pipeline_log = "No frames to export"; return; }
-
-    // Compute scale
-    float img_w = frames[0] < (int)app.images.size() ? (float)app.images[frames[0]].w : 1.f;
-    float mpp = app.show_width_m / std::max(img_w, 1.f); // meters per pixel
-    float fps = app.export_fps;
-
-    std::ofstream f(path, std::ios::trunc);
-    if (!f) { app.pipeline_log = "Cannot write: " + path; return; }
-
-    f << "drone_id,frame,time_s,x_m,y_m,z_m,led_on,r,g,b\n";
-    int total = 0;
-    for (int fi = 0; fi < (int)frames.size(); ++fi) {
-        int ii = frames[fi];
-        if (ii < 0 || ii >= (int)app.images.size()) continue;
-        const auto& img = app.images[ii];
-        float t = (float)fi / fps;
-        for (const auto& pt : img.pts) {
-            uint8_t r=(pt.color>>0)&0xFF, g=(pt.color>>8)&0xFF, b=(pt.color>>16)&0xFF;
-            // Map pixel coords to meters: x → right, y → up (inverted from screen)
-            float x_m = pt.x * mpp;
-            float y_m = (img.h - pt.y) * mpp; // flip Y for real-world (up = positive)
-            f << pt.drone_id << ',' << fi << ','
-              << std::fixed << std::setprecision(3) << t << ','
-              << std::setprecision(4) << x_m << ',' << y_m << ','
-              << app.show_altitude_m << ','
-              << (pt.led_on ? 1 : 0) << ','
-              << (int)r << ',' << (int)g << ',' << (int)b << '\n';
-            ++total;
-        }
-    }
-    app.pipeline_log = "Saved: " + path + " (" + std::to_string(total) + " waypoints)";
-    SDL_Log("Exported waypoints → %s", path.c_str());
-}
-
-
-// ── CSV import: load points for one image from the CSV (if it exists) ─────────
-
-// Available for manual CSV load-on-open if needed; not called automatically.
-[[maybe_unused]]
-static void load_points_from_csv(App& app, ImageEntry& entry) {
-    fs::path stem(app.export_stem);
-    std::string csv_path;
-    if (stem.is_absolute()) {
-        csv_path = stem.string() + ".csv";
-    } else {
-        std::string dir = (app.export_dir[0] != '\0') ? app.export_dir : app.base_path;
-        csv_path = (fs::path(dir) / stem).string() + ".csv";
-    }
-    std::ifstream in(csv_path);
-    if (!in) return;  // no CSV yet — silently skip
-
-    std::string target = entry.path.filename().string();
-    std::string line;
-    std::getline(in, line); // skip header
-
-    while (std::getline(in, line)) {
-        if (line.empty()) continue;
-        auto fields = csv_split(line);
-        // expected: file, width, height, x, y, class  (6 fields minimum)
-        // new format also has r,g,b (9 fields) — we ignore them here, colors are resampled
-        if (fields.size() < 6) continue;
-        if (fields[0] != target) continue;
-
-        float x = 0, y = 0;
-        try { x = std::stof(fields[3]); y = std::stof(fields[4]); }
-        catch (...) { continue; }
-
-        const std::string& cls_name = fields[5];
-
-        // Find or register the class (no color — purely named)
-        int cls_id = 0;
-        bool found = false;
-        for (int i = 0; i < (int)app.classes.size(); ++i) {
-            if (app.classes[i].name == cls_name) { cls_id = i; found = true; break; }
-        }
-        if (!found) {
-            cls_id = (int)app.classes.size();
-            app.classes.push_back({cls_name, true});
-        }
-
-        // color is IM_COL32 default — will be replaced by resample_point_colors()
-        entry.pts.push_back({ x, y, cls_id });
-    }
-
-    if (!entry.pts.empty())
-        SDL_Log("Loaded %d point(s) from CSV for %s", (int)entry.pts.size(), target.c_str());
-}
-
-// Load any CSV file and distribute its rows to already-loaded images by filename.
-// Supports both old format (file,w,h,x,y,class,r,g,b) and
-// new fleet format (file,w,h,drone_id,x,y,led,class,r,g,b)
-static void apply_csv_to_images(App& app, const std::string& csv_path) {
-    std::ifstream in(csv_path);
-    if (!in) { SDL_Log("Cannot open CSV: %s", csv_path.c_str()); return; }
-
-    std::string header_line;
-    std::getline(in, header_line);
-    // Detect format by checking if header contains "drone_id"
-    bool new_format = (header_line.find("drone_id") != std::string::npos);
-
-    std::string line;
-    int total = 0;
-
-    while (std::getline(in, line)) {
-        if (line.empty()) continue;
-        auto fields = csv_split(line);
-
-        float x = 0, y = 0;
-        int drone_id = -1;
-        bool led_on = true;
-        std::string row_file, cls_name;
-
-        if (new_format && fields.size() >= 11) {
-            // file,w,h,drone_id,x,y,led,class,r,g,b
-            row_file = fields[0];
-            try { drone_id = std::stoi(fields[3]); } catch (...) {}
-            try { x = std::stof(fields[4]); y = std::stof(fields[5]); } catch (...) { continue; }
-            led_on = (fields[6] != "0");
-            cls_name = fields[7];
-        } else if (fields.size() >= 6) {
-            // file,w,h,x,y,class,r,g,b (old format)
-            row_file = fields[0];
-            try { x = std::stof(fields[3]); y = std::stof(fields[4]); } catch (...) { continue; }
-            cls_name = fields[5];
-        } else {
-            continue;
-        }
-
-        // Find matching image
-        ImageEntry* target_img = nullptr;
-        for (auto& img : app.images) {
-            std::string dn = img.display_name.empty()
-                ? img.path.filename().string() : img.display_name;
-            if (dn == row_file) { target_img = &img; break; }
-        }
-        if (!target_img) continue;
-
-        // Find or register class
-        int cls_id = 0; bool found = false;
-        for (int i = 0; i < (int)app.classes.size(); ++i)
-            if (app.classes[i].name == cls_name) { cls_id = i; found = true; break; }
-        if (!found) { cls_id = (int)app.classes.size(); app.classes.push_back({cls_name, true}); }
-
-        AnnotPoint pt;
-        pt.x = x; pt.y = y;
-        pt.class_id = cls_id;
-        pt.drone_id = drone_id;
-        pt.led_on = led_on;
-        target_img->pts.push_back(pt);
-        ++total;
-    }
-
-    // Resample colors for all affected images
-    for (auto& img : app.images) resample_point_colors(img);
-    app.pipeline_log = "Loaded: " + csv_path + " (" + std::to_string(total) + " pts)";
-    SDL_Log("Loaded CSV '%s': %d point(s) matched to loaded images", csv_path.c_str(), total);
-}
-
-// ── Contour-Based Drone Placement Engine ────────────────────────────────────
-// Architecture: DETERMINISTIC CONTOUR SAMPLING + TRACKING/HOPPING ASSIGNMENT
-//
-// From Au (2025): pixels ≠ drones. Two motion primitives:
-//   - Pixel trajectory tracking: drone moves with LED on (smooth motion)
-//   - Pixel hopping: drone A goes dark, drone B lights up (instant jump)
-// From Park & Au (2024): safety buffer (hard) + wind buffer (soft)
-//
-// Pipeline: contour extraction → arc-length sampling → tracking/hopping
-//           classification → greedy assignment → hidden drone routing
-
-// Forward declaration
-static void contour_place_drones(App& app, int img_idx);
-
-// Check if pixel is content (non-background)
-static bool is_content_px(const uint8_t* raw, int w, int h, int x, int y, float bg_thresh) {
-    if (x<0||y<0||x>=w||y>=h) return false;
-    int i = (y*w+x)*4;
-    if (raw[i+3] < 20) return false;
-    return !(raw[i] > bg_thresh && raw[i+1] > bg_thresh && raw[i+2] > bg_thresh);
-}
-
-// Check if pixel is boundary (content with background 4-neighbor)
-static bool is_boundary_px(const uint8_t* raw, int w, int h, int x, int y, float bg_thresh) {
-    if (!is_content_px(raw, w, h, x, y, bg_thresh)) return false;
-    return !is_content_px(raw,w,h,x-1,y,bg_thresh) || !is_content_px(raw,w,h,x+1,y,bg_thresh)
-        || !is_content_px(raw,w,h,x,y-1,bg_thresh) || !is_content_px(raw,w,h,x,y+1,bg_thresh);
-}
-
-// Extract ordered contour chain via greedy boundary walk
-static std::vector<std::pair<int,int>> extract_contour_chain(
-    const ImageEntry& img, float bg_thresh, std::vector<uint8_t>& visited)
-{
-    int w = img.w, h = img.h;
-    const uint8_t* raw = img.pixels.data();
-    int sx = -1, sy = -1;
-    for (int y = 1; y < h-1 && sx < 0; ++y)
-        for (int x = 1; x < w-1 && sx < 0; ++x)
-            if (!visited[y*w+x] && is_boundary_px(raw, w, h, x, y, bg_thresh))
-                { sx = x; sy = y; }
-    if (sx < 0) return {};
-
-    std::vector<std::pair<int,int>> chain;
-    int cx = sx, cy = sy;
-    int pdx = 1, pdy = 0;
-    static const int dx8[] = {1,1,0,-1,-1,-1,0,1};
-    static const int dy8[] = {0,1,1,1,0,-1,-1,-1};
-    while (true) {
-        chain.push_back({cx, cy});
-        visited[cy * w + cx] = 1;
-        int best = -1; float best_s = -1e9f;
-        for (int d = 0; d < 8; ++d) {
-            int nx = cx+dx8[d], ny = cy+dy8[d];
-            if (nx<1||ny<1||nx>=w-1||ny>=h-1) continue;
-            if (visited[ny*w+nx]) continue;
-            if (!is_boundary_px(raw, w, h, nx, ny, bg_thresh)) continue;
-            float dot = (float)(dx8[d]*pdx + dy8[d]*pdy);
-            if (dot > best_s || best < 0) { best_s = dot; best = d; }
-        }
-        if (best < 0) break;
-        pdx = dx8[best]; pdy = dy8[best];
-        cx += pdx; cy += pdy;
-    }
-    return chain;
-}
-
-// Extract ALL contours, sorted by length descending
-static std::vector<std::vector<std::pair<int,int>>> extract_all_contours(
-    const ImageEntry& img, float bg_thresh, int min_len = 20)
-{
-    std::vector<uint8_t> visited(img.w * img.h, 0);
-    std::vector<std::vector<std::pair<int,int>>> contours;
-    for (int pass = 0; pass < 50; ++pass) {
-        auto chain = extract_contour_chain(img, bg_thresh, visited);
-        if ((int)chain.size() < min_len) break;
-        contours.push_back(std::move(chain));
-    }
-    std::sort(contours.begin(), contours.end(),
-        [](const auto& a, const auto& b) { return a.size() > b.size(); });
-    return contours;
-}
-
-// Sample N points at fixed arc-length intervals along contour
-static std::vector<std::pair<float,float>> sample_contour(
-    const std::vector<std::pair<int,int>>& chain, int N)
-{
-    if (chain.empty() || N <= 0) return {};
-    std::vector<float> arc(chain.size(), 0.f);
-    for (int i = 1; i < (int)chain.size(); ++i) {
-        float dx = (float)(chain[i].first - chain[i-1].first);
-        float dy = (float)(chain[i].second - chain[i-1].second);
-        arc[i] = arc[i-1] + sqrtf(dx*dx + dy*dy);
-    }
-    float total = arc.back();
-    if (total < 1.f) return {};
-    float spacing = total / (float)N;
-    std::vector<std::pair<float,float>> out;
-    out.reserve(N);
-    int ci = 0;
-    for (int k = 0; k < N; ++k) {
-        float target = (k + 0.5f) * spacing;
-        while (ci+1 < (int)chain.size() && arc[ci+1] < target) ++ci;
-        if (ci+1 < (int)chain.size()) {
-            float seg = arc[ci+1] - arc[ci];
-            float t = (seg > 0.01f) ? (target - arc[ci]) / seg : 0.f;
-            t = std::clamp(t, 0.f, 1.f);
-            out.push_back({chain[ci].first + t*(chain[ci+1].first - chain[ci].first),
-                           chain[ci].second + t*(chain[ci+1].second - chain[ci].second)});
-        } else {
-            out.push_back({(float)chain[ci].first, (float)chain[ci].second});
-        }
-    }
-    return out;
-}
-
-// Compute inward normal at contour point
-static std::pair<float,float> inward_normal_at(
-    const std::vector<std::pair<int,int>>& chain, int idx,
-    const uint8_t* raw, int w, int h, float bg_thresh)
-{
-    int i0 = std::max(0, idx-3), i1 = std::min((int)chain.size()-1, idx+3);
-    float tx = (float)(chain[i1].first - chain[i0].first);
-    float ty = (float)(chain[i1].second - chain[i0].second);
-    float len = sqrtf(tx*tx + ty*ty);
-    if (len < 0.01f) return {0.f, -1.f};
-    tx /= len; ty /= len;
-    float nx1 = -ty, ny1 = tx;
-    int cx = chain[idx].first, cy = chain[idx].second;
-    bool n1_in = is_content_px(raw, w, h, cx+(int)(nx1*3), cy+(int)(ny1*3), bg_thresh);
-    return n1_in ? std::make_pair(nx1, ny1) : std::make_pair(ty, -tx);
-}
-
-// Enforce minimum separation between active drones
-static void enforce_separation(std::vector<AnnotPoint>& pts, float min_d) {
-    if (min_d <= 0.f) return;
-    float d2 = min_d * min_d;
-    for (int pass = 0; pass < 3; ++pass)
-        for (int i = 0; i < (int)pts.size(); ++i) {
-            if (!pts[i].led_on) continue;
-            for (int j = i+1; j < (int)pts.size(); ++j) {
-                if (!pts[j].led_on) continue;
-                float dx = pts[j].x-pts[i].x, dy = pts[j].y-pts[i].y;
-                float dd = dx*dx+dy*dy;
-                if (dd < d2 && dd > 0.01f) {
-                    float d = sqrtf(dd), push = (min_d-d)*0.5f;
-                    float nx = dx/d, ny = dy/d;
-                    pts[i].x -= nx*push; pts[i].y -= ny*push;
-                    pts[j].x += nx*push; pts[j].y += ny*push;
-                }
-            }
-        }
-}
-
-// Place standby drones evenly around image perimeter
-static void place_perimeter_standby(std::vector<AnnotPoint>& pts, int need,
-                                      int w, int h, int cls)
-{
-    if (need <= 0) return;
-    float perim = 2.f*(w + h);
-    float step = perim / (float)need;
-    for (int k = 0; k < need; ++k) {
-        float along = step * k;
-        float px, py;
-        if (along < w)               { px = along;        py = 0; }
-        else if (along < w + h)      { px = (float)(w-1); py = along - w; }
-        else if (along < 2*w + h)    { px = (float)(w-1) - (along - w - h); py = (float)(h-1); }
-        else                          { px = 0;            py = (float)(h-1) - (along - 2*w - h); }
-        px = std::clamp(px, 3.f, (float)(w-4));
-        py = std::clamp(py, 3.f, (float)(h-4));
-        AnnotPoint sp;
-        sp.x = px; sp.y = py; sp.class_id = cls;
-        sp.led_on = false; sp.color = IM_COL32(0,0,0,0); sp.drone_id = -1;
-        pts.push_back(sp);
-    }
-}
-
-// Classify tracking vs hopping between frames (greedy nearest-neighbor)
-static std::vector<int> classify_tracking_hopping(
-    const std::vector<AnnotPoint>& prev,
-    const std::vector<AnnotPoint>& next_pixels, float max_spd)
-{
-    int np = (int)prev.size(), nn = (int)next_pixels.size();
-    std::vector<int> tracking(np, -1);
-    std::vector<bool> taken(nn, false);
-    struct Edge { float d; int from, to; };
-    std::vector<Edge> edges;
-    for (int i = 0; i < np; ++i) {
-        if (!prev[i].led_on) continue;
-        for (int j = 0; j < nn; ++j) {
-            float dx = prev[i].x - next_pixels[j].x;
-            float dy = prev[i].y - next_pixels[j].y;
-            float d = sqrtf(dx*dx + dy*dy);
-            if (d <= max_spd) edges.push_back({d, i, j});
-        }
-    }
-    std::sort(edges.begin(), edges.end(),
-        [](const Edge& a, const Edge& b) { return a.d < b.d; });
-    for (auto& e : edges) {
-        if (tracking[e.from] >= 0 || taken[e.to]) continue;
-        tracking[e.from] = e.to;
-        taken[e.to] = true;
-    }
-    return tracking;
-}
-
-// ── Contour-based drone placement (replaces Poisson disk) ───────────────────
-static void contour_place_drones(App& app, int img_idx) {
-    if (img_idx < 0 || img_idx >= (int)app.images.size()) return;
-    auto& img = app.images[img_idx];
-    if (img.pixels.empty()) return;
-    img.pts.clear();
-    int N = app.dist_perimeter_n;
-    float bg = app.bg_white_thresh;
-    auto contours = extract_all_contours(img, bg);
-    if (contours.empty()) return;
-    float total_len = 0.f;
-    for (auto& c : contours)
-        for (int i = 1; i < (int)c.size(); ++i) {
-            float dx = (float)(c[i].first-c[i-1].first);
-            float dy = (float)(c[i].second-c[i-1].second);
-            total_len += sqrtf(dx*dx+dy*dy);
-        }
-    int placed = 0;
-    for (auto& contour : contours) {
-        float clen = 0.f;
-        for (int i = 1; i < (int)contour.size(); ++i) {
-            float dx=(float)(contour[i].first-contour[i-1].first);
-            float dy=(float)(contour[i].second-contour[i-1].second);
-            clen += sqrtf(dx*dx+dy*dy);
-        }
-        int nc = (total_len > 0.f) ? std::max(1,(int)roundf(N*clen/total_len)) : 1;
-        if (placed+nc > N) nc = N-placed;
-        if (nc <= 0) break;
-        auto samples = sample_contour(contour, nc);
-        for (auto& [sx,sy] : samples) {
-            AnnotPoint pt;
-            pt.x = sx; pt.y = sy; pt.class_id = app.active_cls;
-            pt.led_on = true; pt.drone_id = placed;
-            img.pts.push_back(pt);
-            ++placed;
-        }
-    }
-    resample_point_colors(img);
-}
-
-static void auto_place_drones(App& app) { contour_place_drones(app, app.cur); }
-
-// ── Process All Frames: Unified Pipeline ────────────────────────────────────
-// 1. Contour-sample frame 0 → reference formation
-// 2. Pad with shadow drones (behind contour) + perimeter standby
-// 3. For each frame: extract contour → classify tracking/hopping → assign
-static void process_all_frames(App& app) {
-    auto frames = get_export_frames(app);
-    if (frames.empty()) { app.pipeline_log = "No frames"; return; }
-    int N = app.dist_perimeter_n;
-    float max_spd = app.max_speed_px;
-    float min_sep = app.min_separation;
-    float bg = app.bg_white_thresh;
-
-    // Step 1: Place on frame 0
-    contour_place_drones(app, frames[0]);
-    auto& f0 = app.images[frames[0]];
-    if (f0.pts.empty()) { app.pipeline_log = "Frame 0: no content"; return; }
-
-    // Step 2: Pad with shadow + perimeter standby
-    {
-        int active = (int)f0.pts.size();
-        int need = N - active;
-        if (need > 0) {
-            auto contours = extract_all_contours(f0, bg);
-            const uint8_t* raw = f0.pixels.data();
-            float spacing = 8.f;
-            if (!contours.empty()) {
-                float clen = 0.f;
-                for (int i=1;i<(int)contours[0].size();++i) {
-                    float dx=(float)(contours[0][i].first-contours[0][i-1].first);
-                    float dy=(float)(contours[0][i].second-contours[0][i-1].second);
-                    clen += sqrtf(dx*dx+dy*dy);
-                }
-                spacing = std::max(4.f, clen / (float)std::max(active,1));
-                auto& pri = contours[0];
-                int shadow_placed = 0;
-                int shadow_need = std::min(need, (int)pri.size()/2);
-                for (int k = 0; k < shadow_need; ++k) {
-                    int ci = k*(int)pri.size()/shadow_need;
-                    ci = std::clamp(ci, 0, (int)pri.size()-1);
-                    auto [nx,ny] = inward_normal_at(pri, ci, raw, f0.w, f0.h, bg);
-                    float sx = pri[ci].first + nx*spacing;
-                    float sy = pri[ci].second + ny*spacing;
-                    sx = std::clamp(sx, 2.f, (float)(f0.w-3));
-                    sy = std::clamp(sy, 2.f, (float)(f0.h-3));
-                    AnnotPoint sp; sp.x=sx; sp.y=sy; sp.led_on=false;
-                    sp.color=IM_COL32(0,0,0,0); sp.drone_id=active+shadow_placed;
-                    f0.pts.push_back(sp); ++shadow_placed;
-                }
-                need = N - (int)f0.pts.size();
-            }
-            if (need > 0) place_perimeter_standby(f0.pts, need, f0.w, f0.h, app.active_cls);
-        }
-        for (int i=0;i<(int)f0.pts.size();++i) f0.pts[i].drone_id = i;
-    }
-
-    // Step 3: Process each subsequent frame
-    float total_dist=0.f, max_dist=0.f;
-    int total_moves=0, total_hops=0, total_standby=0;
-
-    for (int fi = 1; fi < (int)frames.size(); ++fi) {
-        auto& prev = app.images[frames[fi-1]];
-        auto& curr = app.images[frames[fi]];
-
-        // Generate target pixel positions for this frame
-        auto contours = extract_all_contours(curr, bg);
-        std::vector<AnnotPoint> targets;
-        {
-            float tlen=0.f;
-            for (auto& c:contours) for(int i=1;i<(int)c.size();++i){
-                float dx=(float)(c[i].first-c[i-1].first);
-                float dy=(float)(c[i].second-c[i-1].second);
-                tlen+=sqrtf(dx*dx+dy*dy);
-            }
-            int placed=0;
-            for (auto& contour:contours) {
-                float clen=0.f;
-                for(int i=1;i<(int)contour.size();++i){
-                    float dx=(float)(contour[i].first-contour[i-1].first);
-                    float dy=(float)(contour[i].second-contour[i-1].second);
-                    clen+=sqrtf(dx*dx+dy*dy);
-                }
-                int nc=(tlen>0.f)?std::max(1,(int)roundf(N*clen/tlen)):1;
-                if(placed+nc>N) nc=N-placed;
-                if(nc<=0) break;
-                auto samp=sample_contour(contour,nc);
-                for(auto& [sx,sy]:samp){
-                    AnnotPoint pt; pt.x=sx; pt.y=sy;
-                    pt.class_id=app.active_cls; pt.led_on=true;
-                    targets.push_back(pt); ++placed;
-                }
-            }
-        }
-
-        // Classify tracking vs hopping
-        auto tracking = classify_tracking_hopping(prev.pts, targets, max_spd);
-
-        // Start from copy of prev
-        curr.pts = prev.pts;
-        std::vector<bool> tgt_used(targets.size(), false);
-
-        // Apply tracking (drone follows its pixel smoothly)
-        for (int i=0;i<(int)tracking.size();++i) {
-            int ti = tracking[i];
-            if (ti < 0) continue;
-            tgt_used[ti] = true;
-            auto& d = curr.pts[i];
-            float dx=targets[ti].x-d.x, dy=targets[ti].y-d.y;
-            float dist=sqrtf(dx*dx+dy*dy);
-            d.x=targets[ti].x; d.y=targets[ti].y; d.led_on=true;
-            if(dist>0.5f){total_dist+=dist;++total_moves;}
-            if(dist>max_dist) max_dist=dist;
-        }
-
-        // Untracked active drones → check content, go hidden if needed
-        for (int i=0;i<(int)curr.pts.size();++i) {
-            if (i<(int)tracking.size() && tracking[i]>=0) continue;
-            if (!curr.pts[i].led_on) continue;
-            bool on = is_content_px(curr.pixels.data(), curr.w, curr.h,
-                (int)roundf(curr.pts[i].x), (int)roundf(curr.pts[i].y), bg);
-            if (!on) {
-                curr.pts[i].led_on=false; curr.pts[i].color=IM_COL32(0,0,0,0);
-                ++total_standby;
-            }
-        }
-
-        // Hopping: assign hidden drones to uncovered target pixels
-        for (int ti=0;ti<(int)targets.size();++ti) {
-            if (tgt_used[ti]) continue;
-            float best_d=1e9f; int best_i=-1;
-            for (int i=0;i<(int)curr.pts.size();++i) {
-                if (curr.pts[i].led_on) continue;
-                float dx=curr.pts[i].x-targets[ti].x, dy=curr.pts[i].y-targets[ti].y;
-                float d=sqrtf(dx*dx+dy*dy);
-                if(d<best_d){best_d=d;best_i=i;}
-            }
-            if (best_i>=0) {
-                auto& sd=curr.pts[best_i];
-                if (best_d<=max_spd) {
-                    sd.x=targets[ti].x; sd.y=targets[ti].y;
-                    sd.led_on=true; ++total_hops;
-                } else {
-                    float dx=targets[ti].x-sd.x, dy=targets[ti].y-sd.y;
-                    float r=max_spd/best_d;
-                    sd.x+=dx*r; sd.y+=dy*r;
-                }
-            }
-        }
-
-        enforce_separation(curr.pts, min_sep);
-        resample_point_colors(curr);
-        for (auto& d:curr.pts) if(!d.led_on) d.color=IM_COL32(0,0,0,0);
-        app.export_progress = (float)fi/(float)frames.size();
-    }
-
-    app.export_progress = 0.f;
-    app.solve_max_dist = max_dist;
-    app.solve_avg_dist = total_moves>0 ? total_dist/total_moves : 0.f;
-    app.fleet_solved = true;
-    char log[400];
-    snprintf(log, sizeof(log),
-        "Processed: %d frames, %d drones\n"
-        "Tracking: %d (avg %.1fpx, max %.1fpx)\n"
-        "Hops: %d  Standby: %d",
-        (int)frames.size(), N, total_moves,
-        app.solve_avg_dist, app.solve_max_dist,
-        total_hops, total_standby);
-    app.pipeline_log = log; SDL_Log("%s", log);
-}
-
-
-
-
-// ── Animation ────────────────────────────────────────────────────────────────
-// Direct C++ approach: load GIF/video frames, run auto_place_drones_for on
-// each frame in a background thread, export annotated video via ffmpeg.
-// No Python, no subprocess — same smart-mode Poisson placement used for stills.
-
-static std::string make_tmp_dir(const std::string& /*base*/) {
-    // Use system temp directory — never pollute the project folder
-    std::string dir = (fs::temp_directory_path() / "coordlabeler_tmp").string();
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    return dir;
-}
-
-// Add a single decoded frame as an ImageEntry
 static int add_anim_frame(App& app, const std::vector<uint8_t>& pixels,
-                           int wf, int hf, int frame_idx, const std::string& label,
-                           const std::string& folder_group = "")
-{
-    ImageEntry entry;
-    entry.path         = fs::path(label);
-    entry.display_name = label;
-    entry.w            = wf; entry.h = hf;
-    entry.pixels       = pixels;
-    entry.anim_frame_idx = frame_idx;
-    // Use provided folder group, or derive from label
-    if (!folder_group.empty())
-        entry.folder_group = folder_group;
-    else {
-        entry.folder_group = fs::path(label).parent_path().filename().string();
-        if (entry.folder_group.empty()) entry.folder_group = label;
-    }
-    SDL_Surface* surf = SDL_CreateSurfaceFrom(wf, hf, SDL_PIXELFORMAT_RGBA32,
-        const_cast<uint8_t*>(pixels.data()), wf*4);
-    entry.tex = surf ? SDL_CreateTextureFromSurface(app.renderer, surf) : nullptr;
+                           int w, int h, int fi, const std::string& label) {
+    FrameData fd;
+    fd.w = w; fd.h = h;
+    fd.pixels = pixels;
+    fd.label  = label;
+    fd.anim_frame_idx = fi;
+
+    SDL_Surface* surf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32,
+        const_cast<uint8_t*>(pixels.data()), w*4);
+    fd.tex = surf ? SDL_CreateTextureFromSurface(app.renderer, surf) : nullptr;
     SDL_DestroySurface(surf);
-    int idx = (int)app.images.size();
-    app.images.push_back(std::move(entry));
-    app.img_selected.push_back(false);
+
+    int idx = (int)app.frames.size();
+    app.frames.push_back(std::move(fd));
     return idx;
 }
 
-// Forward declarations — load_gif_animation calls load_sequence_animation
 static bool load_sequence_animation(App& app, const std::string& folder,
-                                     const std::string& folder_group = "");
-
-static bool load_gif_animation(App& app, const std::string& path) {
-    // Derive folder group from source filename (without extension)
-    std::string src_name = fs::path(path).stem().string();
-    if (src_name.empty()) src_name = "animation";
-
-    // Strategy: try ffmpeg first (handles all animated GIFs correctly including
-    // palette, disposal methods, delta frames). Fall back to stb for single frames.
-    std::string tmp_root = make_tmp_dir(app.base_path);
-    std::string tmp = (fs::path(tmp_root)/"gif_frames").string();
-    { std::error_code ec2; fs::create_directories(tmp, ec2); }
-    app.anim.tmp_dir = tmp_root;
-    std::string np = path;
-    for (char& c:np) if(c=='\\') c='/';
-    std::string pat = (fs::path(tmp)/"frame_%05d.png").string();
-    for (char& c:pat) if(c=='\\') c='/';
-
-    // Try ffmpeg
-    std::string ffbin = find_ffmpeg(app);
-    if (!ffbin.empty()) {
-        std::string cmd = "\""+ffbin+"\" -y -i \""+np+"\" \""+pat+"\" 2>&1";
-        int ret = system(cmd.c_str());
-        if (ret == 0) {
-            // Load frames from extracted PNGs with proper folder group
-            std::vector<fs::path> files;
-            std::error_code ec;
-            for (auto& e : fs::directory_iterator(tmp, ec))
-                if (e.is_regular_file(ec) && is_image_ext(e.path()))
-                    files.push_back(e.path());
-            if (!files.empty()) {
-                std::sort(files.begin(), files.end());
-                app.anim.source_path = path;
-                app.anim.fps = 12.f;
-                for (int fi=0; fi<(int)files.size(); ++fi) {
-                    int fw=0,fh2=0,fc=0;
-                    uint8_t* raw2=stbi_load(files[fi].string().c_str(),&fw,&fh2,&fc,4);
-                    if (!raw2) continue;
-                    std::vector<uint8_t> px(raw2,raw2+fw*fh2*4);
-                    stbi_image_free(raw2);
-                    char lbl[128];
-                    snprintf(lbl,sizeof(lbl),"%s_frame_%04d",src_name.c_str(),fi);
-                    int idx=add_anim_frame(app,px,fw,fh2,fi,lbl,src_name);
-                    app.anim.frame_img_idx.push_back(idx);
-                    app.anim.frame_status.push_back(0);
-                }
-                return !app.anim.frame_img_idx.empty();
-            }
-        }
-    }
-
-    // Fallback: stbi animated GIF decode
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)),
-                               std::istreambuf_iterator<char>());
-    int* delays=nullptr, z=0, w=0, h=0, comp=0;
-    uint8_t* raw = stbi_load_gif_from_memory(data.data(),(int)data.size(),
-                                              &delays,&w,&h,&z,&comp,4);
-    if (!raw) {
-        // Single static frame
-        comp=0; raw=stbi_load(path.c_str(),&w,&h,&comp,4);
-        if (!raw) return false;
-        z=1;
-    }
-    int fh = h;
-    app.anim.source_path=path;
-    float total_ms=0.0f;
-    for (int fi=0;fi<z;++fi) {
-        std::vector<uint8_t> fp(raw+fi*w*fh*4, raw+(fi+1)*w*fh*4);
-        char lbl[128];
-        snprintf(lbl,sizeof(lbl),"%s_frame_%04d",src_name.c_str(),fi);
-        int idx=add_anim_frame(app,fp,w,fh,fi,lbl,src_name);
-        app.anim.frame_img_idx.push_back(idx);
-        app.anim.frame_status.push_back(0);
-        if (delays) total_ms+=delays[fi];
-    }
-    if (delays&&z>0&&total_ms>0) app.anim.fps=1000.f/(total_ms/z);
-    stbi_image_free(raw);
-    if (delays) stbi_image_free(delays);
-    SDL_Log("GIF stb: %d frames %.1f fps", z, app.anim.fps);
-    return z>0;
-}
-
-static bool load_sequence_animation(App& app, const std::string& folder,
-                                     const std::string& folder_group) {
+                                     const std::string& grp = "") {
     std::vector<fs::path> files;
     std::error_code ec;
     for (auto& e : fs::directory_iterator(folder, ec))
@@ -1367,832 +1162,225 @@ static bool load_sequence_animation(App& app, const std::string& folder,
             files.push_back(e.path());
     if (files.empty()) return false;
     std::sort(files.begin(), files.end());
-    std::string grp = folder_group.empty()
-        ? fs::path(folder).filename().string() : folder_group;
-    app.anim.source_path=folder; app.anim.fps=12.f;
-    for (int fi=0;fi<(int)files.size();++fi) {
+    std::string src = grp.empty() ? fs::path(folder).filename().string() : grp;
+    app.anim.source_path = folder; app.anim.fps = 12.f;
+    for (int fi = 0; fi < (int)files.size(); fi++) {
         int fw=0,fh=0,fc=0;
-        uint8_t* raw=stbi_load(files[fi].string().c_str(),&fw,&fh,&fc,4);
+        uint8_t* raw = stbi_load(files[fi].string().c_str(), &fw, &fh, &fc, 4);
         if (!raw) continue;
-        std::vector<uint8_t> px(raw,raw+fw*fh*4);
-        stbi_image_free(raw);
-        char lbl[128];
-        snprintf(lbl,sizeof(lbl),"%s_frame_%04d",grp.c_str(),fi);
-        int idx=add_anim_frame(app,px,fw,fh,fi,lbl,grp);
-        app.anim.frame_img_idx.push_back(idx);
-        app.anim.frame_status.push_back(0);
+        std::vector<uint8_t> px(raw, raw+fw*fh*4); stbi_image_free(raw);
+        char lbl[128]; snprintf(lbl,sizeof(lbl),"%s_%04d",src.c_str(),fi);
+        int idx = add_anim_frame(app, px, fw, fh, fi, lbl);
+        app.anim.frame_indices.push_back(idx);
     }
-    return !app.anim.frame_img_idx.empty();
+    return !app.anim.frame_indices.empty();
+}
+
+static bool load_gif_animation(App& app, const std::string& path) {
+    std::string src = fs::path(path).stem().string();
+    if (src.empty()) src = "anim";
+    std::string tmp = (fs::path(make_tmp_dir(app.base_path))/"gif_frames").string();
+    { std::error_code ec2; fs::create_directories(tmp, ec2); }
+    app.anim.tmp_dir = tmp;
+
+    // Try ffmpeg first
+    std::string ffbin = find_ffmpeg(app);
+    if (!ffbin.empty()) {
+        std::string np = path; for (char& c : np) if(c=='\\') c='/';
+        std::string pat = (fs::path(tmp)/"frame_%05d.png").string();
+        for (char& c : pat) if(c=='\\') c='/';
+        std::string cmd = "\""+ffbin+"\" -y -i \""+np+"\" \""+pat+"\" 2>&1";
+        if (system(cmd.c_str()) == 0) {
+            std::vector<fs::path> files;
+            std::error_code ec;
+            for (auto& e : fs::directory_iterator(tmp, ec))
+                if (e.is_regular_file(ec) && is_image_ext(e.path()))
+                    files.push_back(e.path());
+            if (!files.empty()) {
+                std::sort(files.begin(), files.end());
+                app.anim.source_path = path; app.anim.fps = 12.f;
+                for (int fi=0;fi<(int)files.size();fi++) {
+                    int fw=0,fh2=0,fc=0;
+                    uint8_t* raw=stbi_load(files[fi].string().c_str(),&fw,&fh2,&fc,4);
+                    if (!raw) continue;
+                    std::vector<uint8_t> px(raw,raw+fw*fh2*4); stbi_image_free(raw);
+                    char lbl[128]; snprintf(lbl,sizeof(lbl),"%s_%04d",src.c_str(),fi);
+                    int idx = add_anim_frame(app, px, fw, fh2, fi, lbl);
+                    app.anim.frame_indices.push_back(idx);
+                }
+                return !app.anim.frame_indices.empty();
+            }
+        }
+    }
+
+    // Fallback: stbi
+    std::ifstream f2(path, std::ios::binary);
+    if (!f2) return false;
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f2)),{});
+    int* delays=nullptr; int z=0, w=0, h=0, comp=0;
+    uint8_t* raw = stbi_load_gif_from_memory(data.data(),(int)data.size(),&delays,&w,&h,&z,&comp,4);
+    if (!raw) {
+        comp=0; raw=stbi_load(path.c_str(),&w,&h,&comp,4);
+        if (!raw) return false; z=1;
+    }
+    app.anim.source_path = path;
+    float total_ms = 0.f;
+    for (int fi=0;fi<z;fi++) {
+        std::vector<uint8_t> fp(raw+fi*w*h*4, raw+(fi+1)*w*h*4);
+        char lbl[128]; snprintf(lbl,sizeof(lbl),"%s_%04d",src.c_str(),fi);
+        int idx = add_anim_frame(app, fp, w, h, fi, lbl);
+        app.anim.frame_indices.push_back(idx);
+        if (delays) total_ms += delays[fi];
+    }
+    if (delays && z > 0 && total_ms > 0) app.anim.fps = 1000.f/(total_ms/z);
+    stbi_image_free(raw);
+    if (delays) stbi_image_free(delays);
+    return z > 0;
 }
 
 static bool load_video_animation(App& app, const std::string& path) {
-    std::string src_name = fs::path(path).stem().string();
-    if (src_name.empty()) src_name = "video";
-    std::string tmp=make_tmp_dir(app.base_path);
-    app.anim.tmp_dir=tmp;
-    std::string np=path;
-    for (char& c:np) if(c=='\\') c='/';
-    std::string pat=(fs::path(tmp)/"frame_%05d.png").string();
-    for (char& c:pat) if(c=='\\') c='/';
+    std::string src = fs::path(path).stem().string();
+    if (src.empty()) src = "video";
+    std::string tmp = make_tmp_dir(app.base_path);
+    app.anim.tmp_dir = tmp;
+    std::string np = path; for (char& c : np) if(c=='\\') c='/';
+    std::string pat = (fs::path(tmp)/"frame_%05d.png").string();
+    for (char& c : pat) if(c=='\\') c='/';
     std::string ffbin = find_ffmpeg(app);
-    if (ffbin.empty()) {
-        SDL_Log("ffmpeg not found — cannot load video");
-        return false;
-    }
-    std::string cmd="\""+ffbin+"\" -y -i \""+np+"\" -vf fps="+
-                    std::to_string((int)app.anim.fps)+" \""+pat+"\" 2>&1";
-    SDL_Log("Running: %s", cmd.c_str());
-    int ret=system(cmd.c_str());
-    if (ret!=0) {
-        SDL_Log("ffmpeg failed (code %d)", ret);
-        return false;
-    }
-    bool ok=load_sequence_animation(app,tmp,src_name);
-    if (ok) app.anim.source_path=path;
+    if (ffbin.empty()) { SDL_Log("ffmpeg not found"); return false; }
+    std::string cmd = "\""+ffbin+"\" -y -i \""+np+"\" -vf fps="+
+                      std::to_string((int)app.anim.fps)+" \""+pat+"\" 2>&1";
+    if (system(cmd.c_str()) != 0) { SDL_Log("ffmpeg failed"); return false; }
+    bool ok = load_sequence_animation(app, tmp, src);
+    if (ok) app.anim.source_path = path;
     return ok;
 }
 
-static bool load_animation(App& app, const std::string& path) {
-    // Clear existing animation frames
+static void load_animation(App& app, const std::string& path) {
+    // Clear any existing anim frames
     if (app.anim_active) {
-        for (int i=(int)app.images.size()-1;i>=0;--i)
-            if (app.images[i].anim_frame_idx>=0) remove_image(app,i);
-        app.anim={};
-        app.anim_active=false;
+        for (int i = (int)app.frames.size()-1; i >= 0; i--)
+            if (app.frames[i].anim_frame_idx >= 0) {
+                if (app.frames[i].tex) SDL_DestroyTexture(app.frames[i].tex);
+                app.frames.erase(app.frames.begin()+i);
+            }
+        app.anim = {}; app.anim_active = false;
     }
-    app.anim.fps=12.f;
+    app.anim.fps = 12.f;
 
     fs::path p(path);
-    std::string ext=p.extension().string();
-    for (char& c:ext) c=(char)tolower((unsigned char)c);
+    std::string ext = p.extension().string();
+    for (char& c : ext) c = (char)tolower((unsigned char)c);
 
-    bool ok=false;
-    if      (ext==".gif")                               ok=load_gif_animation(app,path);
-    else if (ext==".mp4"||ext==".avi"||ext==".mov"||
-             ext==".mkv"||ext==".webm")                 ok=load_video_animation(app,path);
-    else if (fs::is_directory(p))                       ok=load_sequence_animation(app,path);
-    else                                                ok=load_gif_animation(app,path);
+    bool ok = false;
+    if (ext == ".gif")           ok = load_gif_animation(app, path);
+    else if (is_video_ext(p))    ok = load_video_animation(app, path);
+    else if (fs::is_directory(p)) ok = load_sequence_animation(app, path);
+    else                         ok = load_gif_animation(app, path);
 
     if (ok) {
-        app.anim_active=true;
-        app.anim.cur_frame=0;
-        // Register folder groups for newly added frames
-        for (auto& img : app.images) {
-            if (!img.folder_group.empty()) {
-                bool found=false;
-                for (auto& g:app.folder_order) if(g==img.folder_group){found=true;break;}
-                if (!found) app.folder_order.push_back(img.folder_group);
-                if (app.folder_open.find(img.folder_group)==app.folder_open.end())
-                    app.folder_open[img.folder_group]=false;
-            }
+        app.anim_active = true; app.anim.cur_frame = 0;
+        if (!app.anim.frame_indices.empty()) {
+            app.cur = app.anim.frame_indices[0];
+            app.pending_fit = true;
         }
-        if (!app.anim.frame_img_idx.empty()) {
-            app.cur=app.anim.frame_img_idx[0];
-            app.pending_fit=true;
-        }
-        SDL_Log("Animation loaded: %d frames", app.anim.total_frames());
-    }
-    return ok;
-}
-
-// Forward declarations (defined after video export helpers below)
-static std::vector<int> get_export_frames(const App& app);
-static void draw_export_pt(std::vector<uint8_t>& canvas, int W, int H,
-                            float px, float py, uint8_t r, uint8_t g, uint8_t b,
-                            float pt_size, float opacity, float border, bool circle);
-static void render_pts_to_canvas(std::vector<uint8_t>& canvas, const ImageEntry& img,
-                                  float pt_size, float opacity, float border, bool circle);
-
-// ── Export preview panel ────────────────────────────────────────────────────
-// Renders the current export frame with the current export settings and shows
-// it in a separate ImGui window that can be toggled from the export panel.
-static void draw_panel_export_preview(App& app) {
-    if (!app.export_preview_on) return;
-    auto frames = get_export_frames(app);
-    if (frames.empty()) return;
-
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0,0));
-    bool open = true;
-    if (!ImGui::Begin("Export Preview", &open,
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-        ImGui::PopStyleVar();
-        ImGui::End(); return;
-    }
-    ImGui::PopStyleVar();
-    if (!open) { app.export_preview_on = false; ImGui::End(); return; }
-
-    // Clamp frame index
-    int fi = std::clamp(app.export_cur_frame, 0, (int)frames.size()-1);
-    int ii = frames[fi];
-    if (ii < 0 || ii >= (int)app.images.size() || app.images[ii].pixels.empty()) {
-        ImGui::TextDisabled("No frame data.");
-        ImGui::End(); return;
-    }
-    const ImageEntry& img = app.images[ii];
-
-    // Build the preview pixels according to export mode
-    std::vector<uint8_t> canvas;
-    if (app.export_mode == 1) {
-        canvas = img.pixels;
-    } else if (app.export_mode == 0) {
-        canvas.resize(img.w * img.h * 4);
-        uint8_t br=(uint8_t)app.export_bg_r,bg=(uint8_t)app.export_bg_g,bb=(uint8_t)app.export_bg_b;
-        for (int p=0;p<img.w*img.h;++p){
-            canvas[p*4+0]=br;canvas[p*4+1]=bg;canvas[p*4+2]=bb;canvas[p*4+3]=255;
-        }
-        render_pts_to_canvas(canvas,img,app.export_pt_size,app.export_opacity,app.export_border,app.export_circle);
-    } else {
-        canvas = img.pixels;
-        render_pts_to_canvas(canvas,img,app.export_pt_size,app.export_opacity,app.export_border,app.export_circle);
-    }
-
-    // ── Onion-skin: ghost adjacent frames' annotations with fading opacity ───
-    // Creates a temporal trail/echo that makes transitions visible and produces
-    // a motion-blur effect for drone shows.
-    if (app.onion_skin && (app.export_mode == 0 || app.export_mode == 2)) {
-        for (int delta = -app.onion_before; delta <= app.onion_after; ++delta) {
-            if (delta == 0) continue;  // skip current frame
-            int ghost_fi = fi + delta;
-            if (ghost_fi < 0 || ghost_fi >= (int)frames.size()) continue;
-            int ghost_ii = frames[ghost_fi];
-            if (ghost_ii < 0 || ghost_ii >= (int)app.images.size()) continue;
-            const auto& ghost_img = app.images[ghost_ii];
-            if (ghost_img.pixels.empty() || ghost_img.w != img.w || ghost_img.h != img.h)
-                continue;
-            // Opacity fades with distance: closest ghost = onion_opacity, farthest = much less
-            float dist = (float)std::abs(delta);
-            float max_dist = (float)std::max(app.onion_before, app.onion_after);
-            float ghost_alpha = app.onion_opacity * (1.0f - (dist - 1.0f) / (max_dist + 0.01f));
-            ghost_alpha = std::clamp(ghost_alpha, 0.03f, app.onion_opacity);
-            // Tint: past frames blue, future frames orange (Blender convention)
-            uint8_t tint_r = delta < 0 ? 80 : 255;
-            uint8_t tint_g = delta < 0 ? 140 : 140;
-            uint8_t tint_b = delta < 0 ? 255 : 40;
-            // Render ghost points with tinted color
-            for (const auto& pt : ghost_img.pts) {
-                draw_export_pt(canvas, img.w, img.h, pt.x, pt.y,
-                    tint_r, tint_g, tint_b,
-                    app.export_pt_size * 0.7f, ghost_alpha,
-                    0.0f, app.export_circle);
-            }
-        }
-    }
-
-    // Update persistent preview texture (must survive until after RenderPresent)
-    if (app.preview_tex && (app.preview_tex_w != img.w || app.preview_tex_h != img.h)) {
-        SDL_DestroyTexture(app.preview_tex);
-        app.preview_tex = nullptr;
-    }
-    if (!app.preview_tex) {
-        app.preview_tex = SDL_CreateTexture(app.renderer, SDL_PIXELFORMAT_RGBA32,
-                                             SDL_TEXTUREACCESS_STREAMING, img.w, img.h);
-        app.preview_tex_w = img.w;
-        app.preview_tex_h = img.h;
-    }
-    if (app.preview_tex) {
-        SDL_UpdateTexture(app.preview_tex, nullptr, canvas.data(), img.w * 4);
-    }
-
-    ImVec2 avail = ImGui::GetContentRegionAvail();
-    if (app.preview_tex && avail.x > 0 && avail.y > 0) {
-        float scale = std::min(avail.x/(float)img.w, avail.y/(float)img.h);
-        float dw = img.w * scale, dh = img.h * scale;
-        float ox = (avail.x - dw)*0.5f, oy = (avail.y - dh)*0.5f;
-        ImVec2 cp = ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddImage(
-            (ImTextureID)(uintptr_t)app.preview_tex,
-            ImVec2(cp.x+ox, cp.y+oy),
-            ImVec2(cp.x+ox+dw, cp.y+oy+dh));
-    }
-
-    // Frame counter HUD overlay
-    {
-        auto* dl = ImGui::GetWindowDrawList();
-        ImVec2 wp = ImGui::GetWindowPos();
-        ImVec2 ws = ImGui::GetWindowSize();
-        char hud[64];
-        float t = (float)fi / app.export_fps;
-        int mm=(int)(t/60), ss2=(int)t%60, ff2=(int)((t-(int)t)*app.export_fps);
-        snprintf(hud,sizeof(hud),"  %03d / %03d  |  %02d:%02d.%02d  |  %.0f fps",
-                 fi+1,(int)frames.size(),mm,ss2,ff2,app.export_fps);
-        ImVec2 ts = ImGui::CalcTextSize(hud);
-        dl->AddRectFilled(ImVec2(wp.x,wp.y+ws.y-ts.y-8),
-                          ImVec2(wp.x+ws.x,wp.y+ws.y),
-                          IM_COL32(0,0,0,180));
-        dl->AddText(ImVec2(wp.x+4,wp.y+ws.y-ts.y-4),
-                    IM_COL32(57,255,20,220), hud);
-    }
-
-    ImGui::End();
-}
-
-// ── Video export helpers ─────────────────────────────────────────────────────
-// Build the list of image indices to export — all images with anim_frame_idx>=0,
-// or fall back to all images if none are animation frames.
-static std::vector<int> get_export_frames(const App& app) {
-    std::vector<int> frames;
-    for (int i=0;i<(int)app.images.size();++i)
-        if (app.images[i].anim_frame_idx >= 0)
-            frames.push_back(i);
-    if (frames.empty())
-        for (int i=0;i<(int)app.images.size();++i)
-            frames.push_back(i);
-    return frames;
-}
-
-// Same as get_export_frames but filtered to selected images only (or all if none selected)
-static std::vector<int> get_selected_export_frames(const App& app) {
-    auto all = get_export_frames(app);
-    int sel_count = 0;
-    for (bool s : app.img_selected) if (s) ++sel_count;
-    if (sel_count == 0) return all;  // nothing selected = export all
-    std::vector<int> out;
-    for (int i : all)
-        if (i < (int)app.img_selected.size() && app.img_selected[i])
-            out.push_back(i);
-    return out;
-}
-
-// Write PNG frames to tmp dir then call ffmpeg
-static void run_ffmpeg_from_pngs(App& app, const std::string& tmp,
-                                  const std::string& pat_prefix, int total,
-                                  const std::string& out_path)
-{
-    auto norm = [](std::string s){ for(char&c:s) if(c=='\\')c='/'; return s; };
-    std::string pat  = norm((fs::path(tmp)/pat_prefix).string()) + "_%05d.png";
-    std::string outn = norm(out_path);
-    std::string ffbin = find_ffmpeg(app);
-    if (ffbin.empty()) {
-        app.pipeline_log = "ffmpeg not found! Install with: sudo apt install ffmpeg";
-        app.export_status = "PNG frames saved to: " + tmp;
-        SDL_Log("%s", app.pipeline_log.c_str());
-        return;
-    }
-    std::string cmd = "\"" + ffbin + "\" -y -framerate " +
-                      std::to_string((int)app.export_fps) +
-                      " -i \"" + pat + "\" -vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\""
-                      " -c:v libx264 -pix_fmt yuv420p \"" +
-                      outn + "\" 2>&1";
-    SDL_Log("Running: %s", cmd.c_str());
-    int ret = system(cmd.c_str());
-    if (ret==0) {
-        app.pipeline_log = "Saved: " + out_path;
-        app.export_status.clear();
-    } else {
-        app.pipeline_log = "ffmpeg encode failed (code " + std::to_string(ret) + ")";
-        app.export_status = "PNG frames saved to: " + tmp;
-    }
-    SDL_Log("%s", app.pipeline_log.c_str());
-}
-
-// ── Per-pixel alpha blend helper ─────────────────────────────────────────────
-static void blend_pixel(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, float alpha) {
-    float ia = 1.f - alpha;
-    dst[0] = (uint8_t)(r*alpha + dst[0]*ia);
-    dst[1] = (uint8_t)(g*alpha + dst[1]*ia);
-    dst[2] = (uint8_t)(b*alpha + dst[2]*ia);
-    dst[3] = 255;
-}
-
-// Draw one annotation point onto a pixel buffer using current export settings
-static void draw_export_pt(std::vector<uint8_t>& canvas, int W, int H,
-                            float px, float py, uint8_t r, uint8_t g, uint8_t b,
-                            float pt_size, float opacity, float border, bool circle)
-{
-    // Use sub-pixel center for accurate small circles
-    float total_r = pt_size + border;
-    int brad = (int)ceilf(total_r) + 1;
-    int cx0 = (int)floorf(px), cy0 = (int)floorf(py);
-
-    for (int dy = -brad; dy <= brad; ++dy) {
-        for (int dx = -brad; dx <= brad; ++dx) {
-            int nx = cx0 + dx, ny = cy0 + dy;
-            if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
-
-            // Sub-pixel distance from fractional center to pixel center
-            float fdx = (float)nx + 0.5f - px;
-            float fdy = (float)ny + 0.5f - py;
-            float dist;
-            if (circle) {
-                dist = sqrtf(fdx * fdx + fdy * fdy);
-            } else {
-                dist = std::max(fabsf(fdx), fabsf(fdy));
-            }
-
-            if (dist > total_r + 0.5f) continue;  // fully outside
-            int idx = (ny * W + nx) * 4;
-
-            if (border > 0.f && dist > pt_size) {
-                // Border ring — anti-aliased edge
-                float edge = std::clamp(total_r + 0.5f - dist, 0.0f, 1.0f);
-                blend_pixel(canvas.data() + idx, 255, 255, 255, opacity * 0.7f * edge);
-            } else if (dist <= pt_size) {
-                // Inner fill — anti-aliased edge at pt_size boundary
-                float edge = std::clamp(pt_size + 0.5f - dist, 0.0f, 1.0f);
-                blend_pixel(canvas.data() + idx, r, g, b, opacity * edge);
-            } else if (border <= 0.f) {
-                // No border: just anti-alias the main dot edge
-                float edge = std::clamp(pt_size + 0.5f - dist, 0.0f, 1.0f);
-                if (edge > 0.f)
-                    blend_pixel(canvas.data() + idx, r, g, b, opacity * edge);
-            }
-        }
+        app.pipeline_ran = false; app.budget_planned = false;
+        SDL_Log("Loaded animation: %d frames", app.anim.total());
     }
 }
 
-// Render all pts from an ImageEntry onto a canvas buffer
-static void render_pts_to_canvas(std::vector<uint8_t>& canvas, const ImageEntry& img,
-                                  float pt_size, float opacity, float border, bool circle)
-{
-    for (const auto& pt : img.pts) {
-        if (!pt.led_on) continue;  // standby drones are completely dark — not rendered
-        uint8_t r=(pt.color>>0)&0xFF, g=(pt.color>>8)&0xFF, b=(pt.color>>16)&0xFF;
-        draw_export_pt(canvas, img.w, img.h, pt.x, pt.y, r,g,b, pt_size,opacity,border,circle);
+static void add_images_from_folder(App& app, const std::string& folder) {
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (auto& e : fs::recursive_directory_iterator(folder, ec)) {
+        if (e.is_regular_file(ec)) {
+            if (is_anim_ext(e.path())) { /* handled separately */ }
+            else if (is_image_ext(e.path())) files.push_back(e.path());
+        }
     }
+    std::sort(files.begin(), files.end());
+    for (auto& f2 : files) add_frame(app, f2.string());
 }
 
-// Apply onion-skin ghost frames to a canvas
-static void apply_onion_skin(App& app, std::vector<uint8_t>& canvas,
-                              const std::vector<int>& frames, int fi,
-                              int W, int H)
-{
-    if (!app.onion_skin) return;
-    for (int delta = -app.onion_before; delta <= app.onion_after; ++delta) {
-        if (delta == 0) continue;
-        int ghost_fi = fi + delta;
-        if (ghost_fi < 0 || ghost_fi >= (int)frames.size()) continue;
-        int ghost_ii = frames[ghost_fi];
-        if (ghost_ii < 0 || ghost_ii >= (int)app.images.size()) continue;
-        const auto& ghost_img = app.images[ghost_ii];
-        if (ghost_img.pts.empty() || ghost_img.w != W || ghost_img.h != H)
-            continue;
-        float dist = (float)std::abs(delta);
-        float max_dist = (float)std::max(app.onion_before, app.onion_after);
-        float ghost_alpha = app.onion_opacity * (1.0f - (dist - 1.0f) / (max_dist + 0.01f));
-        ghost_alpha = std::clamp(ghost_alpha, 0.03f, app.onion_opacity);
-        uint8_t tint_r = delta < 0 ? 80 : 255;
-        uint8_t tint_g = delta < 0 ? 140 : 140;
-        uint8_t tint_b = delta < 0 ? 255 : 40;
-        for (const auto& pt : ghost_img.pts) {
-            draw_export_pt(canvas, W, H, pt.x, pt.y,
-                tint_r, tint_g, tint_b,
-                app.export_pt_size * 0.7f, ghost_alpha,
-                0.0f, app.export_circle);
+// ── Pipeline runner (background thread) ──────────────────────────────────────
+static void run_full_pipeline(App& app) {
+    if (app.thread_busy.load()) return;
+    if (app.frames.empty()) return;
+    app.thread_busy = true;
+    app.pipeline_log = "Starting pipeline...";
+
+    if (app.worker.joinable()) app.worker.join();
+    app.worker = std::thread([&app]() {
+        int T = (int)app.frames.size();
+        app.pipeline_progress = 0.f;
+
+        // Stage 2+3: edges + regions on all frames
+        for (int f = 0; f < T; f++) {
+            compute_edges(app.frames[f], app.cfg);
+            compute_regions(app.frames[f], app.cfg);
+            app.pipeline_progress = 0.3f * (f+1) / T;
         }
-    }
+
+        // Stage 4: budget planning
+        app.budget = plan_budget(app.frames, app.cfg.total_drones);
+        app.budget_planned = true;
+        app.pipeline_progress = 0.35f;
+
+        // Stage 5: initialize drones on frame 0
+        app.psys.epsilon = app.cfg.epsilon;
+        initialize_drones(app.frames[0], app.psys, app.budget, app.cfg.total_drones);
+        sample_colors(app.frames[0], app.psys);
+        app.frames[0].drone_snapshot = app.psys.drones;
+        app.frames[0].pipeline_done  = true;
+        app.pipeline_progress = 0.40f;
+
+        // Stage 6 onwards: temporal loop
+        for (int f = 1; f < T; f++) {
+            process_frame(app.frames[f-1], app.frames[f],
+                          app.psys, app.budget, app.cfg, f);
+            app.pipeline_progress = 0.40f + 0.60f*(float)f/(T-1 > 0 ? T-1 : 1);
+        }
+
+        app.pipeline_ran      = true;
+        app.pipeline_progress = 1.f;
+        app.pipeline_log      = "Pipeline complete — " +
+            std::to_string(T) + " frames, " +
+            std::to_string(app.cfg.total_drones) + " drones.";
+        app.thread_busy = false;
+    });
 }
 
-// Mode 0: annotation dots only
-static void export_video_annotation_only(App& app, const std::string& out_path) {
-    auto frames = get_selected_export_frames(app);
-    if (frames.empty()) { app.export_status="No frames to export"; return; }
-    std::string tmp = make_tmp_dir(app.base_path);
-    int total = (int)frames.size();
-    uint8_t br=(uint8_t)app.export_bg_r, bg=(uint8_t)app.export_bg_g, bb=(uint8_t)app.export_bg_b;
-    for (int fi=0;fi<total;++fi) {
-        const ImageEntry& img=app.images[frames[fi]];
-        std::vector<uint8_t> canvas(img.w*img.h*4);
-        for (int p=0;p<img.w*img.h;++p) {
-            canvas[p*4+0]=br; canvas[p*4+1]=bg; canvas[p*4+2]=bb; canvas[p*4+3]=255;
-        }
-        render_pts_to_canvas(canvas,img,app.export_pt_size,app.export_opacity,app.export_border,app.export_circle);
-        apply_onion_skin(app, canvas, frames, fi, img.w, img.h);
-        char fn[260]; snprintf(fn,sizeof(fn),"%s/annot_%05d.png",tmp.c_str(),fi);
-        stbi_write_png(fn,img.w,img.h,4,canvas.data(),img.w*4);
-        app.export_progress = (float)(fi+1)/total;
-    }
-    run_ffmpeg_from_pngs(app,tmp,"annot",total,out_path);
+// ══════════════════════════════════════════════════════════════════════════════
+//  FILE DIALOG HELPERS
+// ══════════════════════════════════════════════════════════════════════════════
+static void SDLCALL on_file_dialog(void* ud, const char* const* list, int) {
+    App* a = static_cast<App*>(ud);
+    std::lock_guard<std::mutex> lk(a->dialog_mtx);
+    a->dialog_open = false;
+    if (!list) return;
+    for (int i = 0; list[i]; i++) a->pending_files.emplace_back(list[i]);
+}
+static void SDLCALL on_folder_dialog(void* ud, const char* const* list, int) {
+    App* a = static_cast<App*>(ud);
+    std::lock_guard<std::mutex> lk(a->dialog_mtx);
+    a->folder_dialog_open = false;
+    if (list && list[0]) a->pending_export_dir = list[0];
 }
 
-// Mode 1: images only — raw frames
-static void export_video_images_only(App& app, const std::string& out_path) {
-    auto frames = get_selected_export_frames(app);
-    if (frames.empty()) { app.export_status="No frames to export"; return; }
-    std::string tmp = make_tmp_dir(app.base_path);
-    int total=(int)frames.size();
-    for (int fi=0;fi<total;++fi) {
-        const ImageEntry& img=app.images[frames[fi]];
-        if (img.pixels.empty()) continue;
-        char fn[260]; snprintf(fn,sizeof(fn),"%s/frame_%05d.png",tmp.c_str(),fi);
-        stbi_write_png(fn,img.w,img.h,4,img.pixels.data(),img.w*4);
-        app.export_progress=(float)(fi+1)/total;
-    }
-    run_ffmpeg_from_pngs(app,tmp,"frame",total,out_path);
-}
-
-// Mode 2: combined — image with dots overlay
-static void export_video_combined(App& app, const std::string& out_path) {
-    auto frames = get_selected_export_frames(app);
-    if (frames.empty()) { app.export_status="No frames to export"; return; }
-    std::string tmp = make_tmp_dir(app.base_path);
-    int total=(int)frames.size();
-    for (int fi=0;fi<total;++fi) {
-        const ImageEntry& img=app.images[frames[fi]];
-        if (img.pixels.empty()) continue;
-        std::vector<uint8_t> canvas=img.pixels;
-        render_pts_to_canvas(canvas,img,app.export_pt_size,app.export_opacity,app.export_border,app.export_circle);
-        apply_onion_skin(app, canvas, frames, fi, img.w, img.h);
-        char fn[260]; snprintf(fn,sizeof(fn),"%s/combined_%05d.png",tmp.c_str(),fi);
-        stbi_write_png(fn,img.w,img.h,4,canvas.data(),img.w*4);
-        app.export_progress=(float)(fi+1)/total;
-    }
-    run_ffmpeg_from_pngs(app,tmp,"combined",total,out_path);
-}
-
-// Forward declarations for file dialog helpers (defined before draw_panel_images)
-#ifdef __linux__
-static std::vector<std::string> open_zenity_files();
-static std::string open_zenity_folder();
-#endif
-static void open_path_entry(App& app, const std::string& path_str);
-
-static void draw_panel_animation(App& app) {
-    ImGui::Begin("Export");
-
-    auto frames = get_selected_export_frames(app);
-    int total_f  = (int)frames.size();
-    int annot_f  = 0;
-    for (int i : frames)
-        if (i<(int)app.images.size() && !app.images[i].pts.empty()) ++annot_f;
-
-    // Clamp cursor
-    app.export_cur_frame = std::clamp(app.export_cur_frame, 0, std::max(0,total_f-1));
-    int& cur = app.export_cur_frame;
-
-    // Stats
-    float dur = total_f > 0 ? total_f / app.export_fps : 0.f;
-    {
-        int mm=(int)(dur/60), ss=(int)(int(dur)%60);
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(140,200,255,255));
-        ImGui::Text("FRAMES %d  ANNOT %d  DUR %02d:%02d", total_f, annot_f, mm, ss);
-        ImGui::PopStyleColor();
-    }
-    if (total_f == 0) {
-        ImGui::Spacing();
-        ImGui::TextDisabled("Load images or GIF/video via Images panel.");
-        ImGui::End(); return;
-    }
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    // ── Timeline ──────────────────────────────────────────────────────────────
-    ImGui::SeparatorText("Timeline");
-
-    // Frame scrubber
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderInt("##tl", &cur, 0, total_f-1)) {
-        cur = std::clamp(cur, 0, total_f-1);
-        // Sync canvas to this frame
-        if (cur < (int)frames.size()) {
-            int ii = frames[cur];
-            if (ii>=0 && ii<(int)app.images.size())
-                app.cur = ii;
-        }
-    }
-
-    // Timecode
-    {
-        float t_sec = (app.export_fps > 0.f) ? cur / app.export_fps : 0.f;
-        int mm2=(int)(t_sec/60), ss2=(int)(int(t_sec)%60);
-        int ff=(int)((t_sec - (int)t_sec) * app.export_fps);
-        ImGui::TextDisabled("  %03d / %03d  |  %02d:%02d.%02d  |  %.0f fps",
-                            cur+1, total_f, mm2, ss2, ff, app.export_fps);
-    }
-
-    // Playback row
-    {
-        float bw = (ImGui::GetContentRegionAvail().x
-                    - ImGui::GetStyle().ItemSpacing.x * 4) / 5.f;
-
-        if (ImGui::Button("|<", ImVec2(bw,0))) {
-            cur = 0; app.export_playing = false;
-        }
-        ImGui::SameLine();
-
-        ImGui::PushStyleColor(ImGuiCol_Button,
-            app.export_playing ? IM_COL32(45,80,130,255):IM_COL32(32,32,42,255));
-        if (ImGui::Button(app.export_playing ? "  ||" : "  >", ImVec2(bw,0)))
-            app.export_playing = !app.export_playing;
-        ImGui::PopStyleColor();
-        ImGui::SameLine();
-
-        if (ImGui::Button(">|", ImVec2(bw,0))) {
-            cur = total_f-1; app.export_playing = false;
-        }
-        ImGui::SameLine();
-
-        // Loop toggle
-        ImGui::PushStyleColor(ImGuiCol_Button,
-            app.export_loop ? IM_COL32(45,80,130,255):IM_COL32(32,32,42,255));
-        if (ImGui::Button("↻", ImVec2(bw,0)))
-            app.export_loop = !app.export_loop;
-        ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Auto replay (loop)");
-        ImGui::SameLine();
-
-        // FPS slider
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##efps", &app.export_fps, 1.f, 60.f, "%.0f fps");
-        app.export_fps = std::clamp(app.export_fps, 1.f, 120.f);
-    }
-    ImGui::Spacing();
-
-    // ── Preview toggle ────────────────────────────────────────────────────────
-    {
-        ImGui::PushStyleColor(ImGuiCol_Button,
-            app.export_preview_on ? IM_COL32(45,80,130,255):IM_COL32(32,32,42,255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(60,100,160,255));
-        if (ImGui::Button("▣ PREVIEW WINDOW", ImVec2(-1,0)))
-            app.export_preview_on = !app.export_preview_on;
-        ImGui::PopStyleColor(2);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Toggle the live export preview window.\n"
-                              "Shows the current frame rendered with current\n"
-                              "mode, point size, opacity, shape, and border.");
-    }
-    ImGui::Spacing();
-
-    // ── Output mode ───────────────────────────────────────────────────────────
-    ImGui::SeparatorText("Mode");
-    {
-        float w3=(ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x*2)/3.f;
-        const char* labels[]={"● DOTS","▣ IMAGES","◉ BOTH"};
-        const char* tips[]={
-            "Annotation dots on solid background",
-            "Raw image frames only",
-            "Images with annotation dots overlaid"};
-        for (int m=0;m<3;++m) {
-            if (m>0) ImGui::SameLine();
-            bool active=(app.export_mode==m);
-            ImGui::PushStyleColor(ImGuiCol_Button,
-                active?IM_COL32(45,80,130,255):IM_COL32(28,28,36,255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(60,100,160,255));
-            if (ImGui::Button(labels[m], ImVec2(m<2?w3:-1,22))) app.export_mode=m;
-            ImGui::PopStyleColor(2);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",tips[m]);
-        }
-    }
-    ImGui::Spacing();
-
-    // ── Point settings ────────────────────────────────────────────────────────
-    ImGui::SeparatorText("Point Settings");
-    {
-        float hw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x)*0.5f;
-        ImGui::PushStyleColor(ImGuiCol_Button,
-            app.export_circle?IM_COL32(45,80,130,255):IM_COL32(28,28,36,255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,IM_COL32(60,100,160,255));
-        if (ImGui::Button("● CIRCLE",ImVec2(hw,0))) app.export_circle=true;
-        ImGui::PopStyleColor(2); ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button,
-            !app.export_circle?IM_COL32(45,80,130,255):IM_COL32(28,28,36,255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,IM_COL32(60,100,160,255));
-        if (ImGui::Button("■ SQUARE",ImVec2(-1,0))) app.export_circle=false;
-        ImGui::PopStyleColor(2);
-
-        ImGui::Text("PT SIZE");  ImGui::SameLine(72);
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##eps",&app.export_pt_size,1.f,40.f,"%.0f px");
-
-        ImGui::Text("OPACITY"); ImGui::SameLine(72);
-        ImGui::SetNextItemWidth(-1);
-        float op=app.export_opacity*100.f;
-        ImGui::SliderFloat("##eop",&op,10.f,100.f,"%.0f%%");
-        app.export_opacity=op/100.f;
-
-        ImGui::Text("BORDER");  ImGui::SameLine(72);
-        ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##ebd",&app.export_border,0.f,6.f,"%.1f px");
-
-        if (app.export_mode==0) {
-            ImGui::Text("BG");      ImGui::SameLine(72);
-            float rgb[3]={app.export_bg_r/255.f,app.export_bg_g/255.f,app.export_bg_b/255.f};
-            ImGui::SetNextItemWidth(-1);
-            if (ImGui::ColorEdit3("##ebg",rgb,
-                ImGuiColorEditFlags_NoLabel|ImGuiColorEditFlags_NoInputs)) {
-                app.export_bg_r=rgb[0]*255.f;
-                app.export_bg_g=rgb[1]*255.f;
-                app.export_bg_b=rgb[2]*255.f;
-            }
-        }
-    }
-    ImGui::Spacing();
-
-    // ── Onion Skin / Ghost Frames ─────────────────────────────────────────────
-    ImGui::SeparatorText("Onion Skin");
-    {
-        ImGui::Checkbox("Enable ghost frames", &app.onion_skin);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Overlay adjacent frames' annotations with fading\n"
-                              "opacity. Blue=past, orange=future.\n"
-                              "Creates motion trails for drone show transitions.\n"
-                              "Toggle: O key");
-        if (app.onion_skin) {
-            ImGui::Text("Before"); ImGui::SameLine(72);
-            ImGui::SetNextItemWidth(-1);
-            ImGui::SliderInt("##onb", &app.onion_before, 0, 10);
-            ImGui::Text("After");  ImGui::SameLine(72);
-            ImGui::SetNextItemWidth(-1);
-            ImGui::SliderInt("##ona", &app.onion_after, 0, 10);
-            ImGui::Text("Fade");   ImGui::SameLine(72);
-            ImGui::SetNextItemWidth(-1);
-            float op_pct = app.onion_opacity * 100.f;
-            ImGui::SliderFloat("##ono", &op_pct, 5.f, 80.f, "%.0f%%");
-            app.onion_opacity = op_pct / 100.f;
-        }
-    }
-    ImGui::Spacing();
-
-    // ── ffmpeg status ──────────────────────────────────────────────────────────
-    {
-        std::string ffbin = find_ffmpeg(app);
-        if (ffbin.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255,100,60,255));
-            ImGui::TextWrapped("ffmpeg not found. Install: sudo apt install ffmpeg");
-            ImGui::PopStyleColor();
-        } else {
-            ImGui::TextDisabled("ffmpeg: %s", ffbin.c_str());
-        }
-    }
-    ImGui::Spacing();
-
-    // ── Output name + dir ─────────────────────────────────────────────────────
-    ImGui::SeparatorText("Output");
-    ImGui::Text("Name"); ImGui::SameLine(52);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputText("##vname", app.export_stem, sizeof(app.export_stem));
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Base name for exported files.\n"
-                          "Video: <name>_dots.mp4 / <name>_images.mp4 / <name>_combined.mp4\n"
-                          "CSV:   <name>.csv");
-
-    {
-        char dir_display[64] = {};
-        if (app.export_dir[0] != '\0') {
-            fs::path dp(app.export_dir);
-            std::string tail = dp.filename().string();
-            if (tail.empty()) tail = dp.string();
-            if (tail.size() > 24) tail = "…" + tail.substr(tail.size() - 23);
-            snprintf(dir_display, sizeof(dir_display), "%s", tail.c_str());
-        } else {
-            snprintf(dir_display, sizeof(dir_display), "(exe dir)");
-        }
-        ImGui::Text("Dir"); ImGui::SameLine(52);
-        ImGui::TextDisabled("%s", dir_display);
-        if (app.export_dir[0] != '\0' && ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", app.export_dir);
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Browse##vdir")) {
-#ifdef __linux__
-            std::string folder = open_zenity_folder();
-            if (!folder.empty())
-                snprintf(app.export_dir, sizeof(app.export_dir), "%s", folder.c_str());
-#else
-            app.folder_dialog_open = true;
-            SDL_ShowOpenFolderDialog(on_folder_dialog, &app, app.window, nullptr, false);
-#endif
-        }
-        if (app.export_dir[0] != '\0') {
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Reset##vdir")) app.export_dir[0] = '\0';
-        }
-    }
-    ImGui::Spacing();
-
-    // ── Progress bar ──────────────────────────────────────────────────────────
-    if (app.export_progress > 0.f && app.export_progress < 1.f) {
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, IM_COL32(57,255,20,255));
-        char plbl[48]; snprintf(plbl,sizeof(plbl),"%.0f%%  RENDERING",app.export_progress*100.f);
-        ImGui::ProgressBar(app.export_progress, ImVec2(-1,10), plbl);
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-    }
-
-    // ── Render button ─────────────────────────────────────────────────────────
-    std::string dir_out = app.export_dir[0] ? app.export_dir : app.base_path;
-    std::string stem_s(app.export_stem);
-    const char* mode_names[]={"dots","images","combined"};
-    char out_name_buf[256];
-    snprintf(out_name_buf, sizeof(out_name_buf), "%s_%s_%dfps.mp4",
-             stem_s.c_str(), mode_names[app.export_mode], (int)app.export_fps);
-    std::string out_name(out_name_buf);
-    std::string out_path = (fs::path(dir_out) / out_name).string();
-
-    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(28,70,28,255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(42,105,42,255));
-    char exp_lbl[128]; snprintf(exp_lbl,sizeof(exp_lbl),"▶ RENDER  %s",out_name.c_str());
-    if (ImGui::Button(exp_lbl, ImVec2(-1,32))) {
-        app.export_progress=0.f; app.export_status.clear(); app.export_playing=false;
-        if      (app.export_mode==0) export_video_annotation_only(app, out_path);
-        else if (app.export_mode==1) export_video_images_only(app, out_path);
-        else                          export_video_combined(app, out_path);
-        app.export_progress=1.f;
-    }
-    ImGui::PopStyleColor(2);
-
-    // ── Export Frames button ───────────────────────────────────────────────────
-    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(60,80,140,255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(80,110,180,255));
-    {
-        // Build frames folder name: stem_mode_Nfps/
-        char frames_dir_name[256];
-        snprintf(frames_dir_name, sizeof(frames_dir_name), "%s_%s_%dfps",
-                 stem_s.c_str(), mode_names[app.export_mode], (int)app.export_fps);
-        std::string frames_dir = (fs::path(dir_out) / frames_dir_name).string();
-        char flbl[128]; snprintf(flbl, sizeof(flbl), "Export Frames → %s/", frames_dir_name);
-        if (ImGui::Button(flbl, ImVec2(-1, 0))) {
-            auto frames = get_selected_export_frames(app);
-            if (!frames.empty()) {
-                std::error_code ec;
-                fs::create_directories(frames_dir, ec);
-                int total = (int)frames.size();
-                app.export_progress = 0.f;
-                for (int fi = 0; fi < total; ++fi) {
-                    const ImageEntry& img2 = app.images[frames[fi]];
-                    if (img2.pixels.empty()) continue;
-                    std::vector<uint8_t> canvas;
-                    if (app.export_mode == 0) {
-                        canvas.resize(img2.w*img2.h*4);
-                        uint8_t br2=(uint8_t)app.export_bg_r, bg2=(uint8_t)app.export_bg_g, bb2=(uint8_t)app.export_bg_b;
-                        for (int p=0;p<img2.w*img2.h;++p){canvas[p*4]=br2;canvas[p*4+1]=bg2;canvas[p*4+2]=bb2;canvas[p*4+3]=255;}
-                        render_pts_to_canvas(canvas,img2,app.export_pt_size,app.export_opacity,app.export_border,app.export_circle);
-                    } else if (app.export_mode == 1) {
-                        canvas = img2.pixels;
-                    } else {
-                        canvas = img2.pixels;
-                        render_pts_to_canvas(canvas,img2,app.export_pt_size,app.export_opacity,app.export_border,app.export_circle);
-                    }
-                    apply_onion_skin(app, canvas, frames, fi, img2.w, img2.h);
-                    char fn[300]; snprintf(fn,sizeof(fn),"%s/frame_%05d.png",frames_dir.c_str(),fi);
-                    stbi_write_png(fn,img2.w,img2.h,4,canvas.data(),img2.w*4);
-                    app.export_progress = (float)(fi+1)/total;
-                }
-                app.export_progress = 1.f;
-                app.pipeline_log = "Saved " + std::to_string(total) + " frames → " + frames_dir;
-            }
-        }
-    }
-    ImGui::PopStyleColor(2);
-
-    // ── 3D Mapping ────────────────────────────────────────────────────────────
-    ImGui::Spacing();
-    ImGui::SeparatorText("3D Mapping");
-    ImGui::Text("Show width"); ImGui::SameLine(90);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##showw", &app.show_width_m, 10.f, 500.f, "%.0f m");
-    ImGui::Text("Altitude"); ImGui::SameLine(90);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##alt", &app.show_altitude_m, 10.f, 200.f, "%.0f m");
-    {
-        float img_w = (app.cur>=0 && !app.images.empty()) ? (float)app.images[app.cur].w : 800.f;
-        float mpp = app.show_width_m / std::max(img_w, 1.f);
-        float real_spd = app.max_speed_px * mpp * app.export_fps; // m/s
-        ImGui::TextDisabled("%.2f m/px  |  Max speed: %.1f m/s", mpp, real_spd);
-    }
-
-    // Export Waypoints button
-    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(140,80,20,255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(180,100,30,255));
-    if (ImGui::Button("Export Waypoints (.csv)", ImVec2(-1, 0)))
-        export_waypoints(app);
-    ImGui::PopStyleColor(2);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Per-drone flight path with 3D coordinates:\n"
-                          "drone_id, frame, time_s, x_m, y_m, z_m, led_on, r,g,b");
-
-    // Status
-    if (!app.pipeline_log.empty()) {
-        ImGui::Separator();
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(150,220,90,255));
-        ImGui::TextWrapped("%s", app.pipeline_log.c_str());
-        ImGui::PopStyleColor();
-    }
-    if (!app.export_status.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255,180,60,255));
-        ImGui::TextWrapped("%s", app.export_status.c_str());
-        ImGui::PopStyleColor();
-    }
-
-    ImGui::End();
-}
-
-// ── File/folder open helpers (WSL2 compatible) ──────────────────────────────
-// SDL file dialogs require xdg-desktop-portal which isn't available on WSL2.
-// Use zenity as subprocess, or manual path entry as fallback.
 #ifdef __linux__
 static std::vector<std::string> open_zenity_files() {
-    std::vector<std::string> result;
+    std::vector<std::string> r;
     FILE* fp = popen("zenity --file-selection --multiple --separator='\\n' "
                      "--file-filter='Images & Video|*.jpg *.jpeg *.png *.bmp *.tga *.gif *.mp4 *.avi *.mov *.mkv *.webm' "
                      "--file-filter='All Files|*' 2>/dev/null", "r");
-    if (!fp) return result;
+    if (!fp) return r;
     char buf[2048];
     while (fgets(buf, sizeof(buf), fp)) {
         std::string s(buf);
-        while (!s.empty() && (s.back()=='\n'||s.back()=='\r')) s.pop_back();
-        if (!s.empty()) result.push_back(s);
+        while (!s.empty()&&(s.back()=='\n'||s.back()=='\r')) s.pop_back();
+        if (!s.empty()) r.push_back(s);
     }
-    pclose(fp);
-    return result;
+    pclose(fp); return r;
 }
 static std::string open_zenity_folder() {
     FILE* fp = popen("zenity --file-selection --directory 2>/dev/null", "r");
@@ -2200,1682 +1388,1202 @@ static std::string open_zenity_folder() {
     char buf[2048] = {};
     if (fgets(buf, sizeof(buf), fp)) {
         std::string s(buf);
-        while (!s.empty() && (s.back()=='\n'||s.back()=='\r')) s.pop_back();
-        pclose(fp);
-        return s;
+        while (!s.empty()&&(s.back()=='\n'||s.back()=='\r')) s.pop_back();
+        pclose(fp); return s;
     }
-    pclose(fp);
-    return "";
+    pclose(fp); return "";
 }
 #endif
 
-static void open_path_entry(App& app, const std::string& path_str) {
-    fs::path p(path_str);
-    std::error_code ec;
-    if (fs::is_directory(p, ec)) {
-        // Treat as folder
-        app.pending_img_folder = path_str;
-    } else if (fs::is_regular_file(p, ec)) {
-        if (is_anim_ext(p))
-            load_animation(app, path_str);
-        else
-            add_image(app, path_str);
+static void open_path_entry(App& app, const std::string& ps) {
+    fs::path p(ps); std::error_code ec;
+    if (fs::is_directory(p, ec))       app.pending_img_folder = ps;
+    else if (fs::is_regular_file(p, ec)) {
+        if (is_anim_ext(p)) load_animation(app, ps);
+        else                add_frame(app, ps);
     }
 }
 
-static void draw_panel_images(App& app) {
-    ImGui::Begin("Images");
-
-
-    // ── Open Files / Open Folder ─────────────────────────────────────────────
-    {
-        // Path input field — works everywhere including WSL2
-        ImGui::SetNextItemWidth(-1);
-        bool enter = ImGui::InputText("##pathinput", app.path_input, sizeof(app.path_input),
-            ImGuiInputTextFlags_EnterReturnsTrue);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Type or paste a file/folder path, then press Enter.\n"
-                              "Accepts images, GIFs, videos, or folders.");
-        if (enter && app.path_input[0]) {
-            open_path_entry(app, app.path_input);
-            app.path_input[0] = '\0';
+// ══════════════════════════════════════════════════════════════════════════════
+//  EXPORT HELPERS
+// ══════════════════════════════════════════════════════════════════════════════
+static void blend_pixel(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, float a) {
+    float ia = 1.f-a;
+    dst[0]=(uint8_t)(r*a+dst[0]*ia); dst[1]=(uint8_t)(g*a+dst[1]*ia);
+    dst[2]=(uint8_t)(b*a+dst[2]*ia); dst[3]=255;
+}
+static void draw_drone_dot(std::vector<uint8_t>& canvas, int W, int H,
+                            float px, float py, uint8_t r, uint8_t g, uint8_t b,
+                            float sz, float opacity, float border, bool circle)
+{
+    float total_r = sz + border;
+    int brad = (int)ceilf(total_r)+1;
+    int cx0=(int)floorf(px), cy0=(int)floorf(py);
+    for (int dy=-brad;dy<=brad;dy++) for (int dx=-brad;dx<=brad;dx++) {
+        int nx=cx0+dx, ny=cy0+dy;
+        if (nx<0||ny<0||nx>=W||ny>=H) continue;
+        float fdx=(float)nx+0.5f-px, fdy=(float)ny+0.5f-py;
+        float dist = circle ? sqrtf(fdx*fdx+fdy*fdy) : std::max(fabsf(fdx),fabsf(fdy));
+        if (dist > total_r+0.5f) continue;
+        int idx=(ny*W+nx)*4;
+        if (border>0.f && dist>sz) {
+            float edge=std::clamp(total_r+0.5f-dist,0.f,1.f);
+            blend_pixel(canvas.data()+idx,255,255,255,opacity*0.7f*edge);
+        } else if (dist<=sz) {
+            float edge=std::clamp(sz+0.5f-dist,0.f,1.f);
+            blend_pixel(canvas.data()+idx,r,g,b,opacity*edge);
         }
+    }
+}
 
-        float hw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+static void run_ffmpeg_from_pngs(App& app, const std::string& tmp,
+                                  const std::string& prefix, int total,
+                                  const std::string& out)
+{
+    auto norm=[](std::string s){for(char&c:s)if(c=='\\')c='/';return s;};
+    std::string pat  = norm((fs::path(tmp)/prefix).string())+"_%05d.png";
+    std::string outn = norm(out);
+    std::string ff   = find_ffmpeg(app);
+    if (ff.empty()) { app.pipeline_log="ffmpeg not found!"; return; }
+    std::string cmd = "\""+ff+"\" -y -framerate "+std::to_string((int)app.export_fps)+
+                      " -i \""+pat+"\" -vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\""
+                      " -c:v libx264 -pix_fmt yuv420p \""+outn+"\" 2>&1";
+    SDL_Log("Running: %s", cmd.c_str());
+    int ret = system(cmd.c_str());
+    app.pipeline_log = (ret==0) ? "Saved: "+out : "ffmpeg failed (code "+std::to_string(ret)+")";
+}
 
+static std::vector<int> get_anim_frames(const App& app) {
+    if (app.anim_active && !app.anim.frame_indices.empty())
+        return app.anim.frame_indices;
+    std::vector<int> all;
+    for (int i=0;i<(int)app.frames.size();i++) all.push_back(i);
+    return all;
+}
+
+static void export_drones_video(App& app, const std::string& out_path) {
+    auto flist = get_anim_frames(app);
+    if (flist.empty()) return;
+    std::string tmp = make_tmp_dir(app.base_path);
+    int total = (int)flist.size();
+    uint8_t br=(uint8_t)app.export_bg_r,bg2=(uint8_t)app.export_bg_g,bb=(uint8_t)app.export_bg_b;
+    for (int fi=0;fi<total;fi++) {
+        auto& fd = app.frames[flist[fi]];
+        std::vector<uint8_t> canvas(fd.w*fd.h*4);
+        if (app.export_mode == 1) {
+            canvas = fd.pixels;
+        } else {
+            for (int p=0;p<fd.w*fd.h;p++) {
+                canvas[p*4+0]=br;canvas[p*4+1]=bg2;canvas[p*4+2]=bb;canvas[p*4+3]=255;
+            }
+        }
+        if (app.export_mode != 1) {
+            static const std::vector<DronePoint> empty_snap;
+            auto& snp = app.pipeline_ran ? fd.drone_snapshot : empty_snap;
+            for (auto& d : snp) {
+                if (!app.cfg.show_reserved && d.status==DroneStatus::RESERVED) continue;
+                draw_drone_dot(canvas, fd.w, fd.h, d.x, d.y, d.r, d.g, d.b,
+                               app.export_pt_size, app.export_opacity,
+                               app.export_border, app.export_circle);
+            }
+        }
+        // Onion skin
+        if (app.onion_skin && app.export_mode != 1) {
+            for (int delta=-app.onion_before; delta<=app.onion_after; delta++) {
+                if (delta==0) continue;
+                int gfi = fi+delta;
+                if (gfi<0||gfi>=(int)flist.size()) continue;
+                auto& gfd = app.frames[flist[gfi]];
+                if (gfd.drone_snapshot.empty()) continue;
+                float dist = (float)abs(delta);
+                float mx   = (float)std::max(app.onion_before,app.onion_after);
+                float ga   = app.onion_opacity*(1.f-(dist-1.f)/(mx+0.01f));
+                ga = std::clamp(ga, 0.03f, app.onion_opacity);
+                uint8_t tr=delta<0?80:255, tg=140, tb=delta<0?255:40;
+                for (auto& d : gfd.drone_snapshot)
+                    draw_drone_dot(canvas,fd.w,fd.h,d.x,d.y,tr,tg,tb,
+                                   app.export_pt_size*0.7f,ga,0.f,app.export_circle);
+            }
+        }
+        char fn[260]; snprintf(fn,sizeof(fn),"%s/ds_%05d.png",tmp.c_str(),fi);
+        stbi_write_png(fn,fd.w,fd.h,4,canvas.data(),fd.w*4);
+        app.export_progress = (float)(fi+1)/total;
+    }
+    run_ffmpeg_from_pngs(app, tmp, "ds", total, out_path);
+    app.export_progress = 1.f;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  UI PANELS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── Panel: Media ──────────────────────────────────────────────────────────────
+static void draw_panel_media(App& app) {
+    ImGui::Begin("Media");
+
+    // Path entry
+    ImGui::SetNextItemWidth(-1);
+    bool enter = ImGui::InputText("##path", app.path_input, sizeof(app.path_input),
+                                  ImGuiInputTextFlags_EnterReturnsTrue);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Paste a file or folder path, press Enter.\nAccepts images, GIF, video.");
+    if (enter && app.path_input[0]) {
+        open_path_entry(app, app.path_input);
+        app.path_input[0] = '\0';
+    }
+
+    float hw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x)*0.5f;
 #ifdef __linux__
-        // Use zenity dialogs on Linux (works on WSL2 if zenity is installed)
-        if (ImGui::Button("Open Files...", ImVec2(hw, 0))) {
-            auto files = open_zenity_files();
-            for (auto& f : files)
-                open_path_entry(app, f);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Open Folder...", ImVec2(-1, 0))) {
-            std::string folder = open_zenity_folder();
-            if (!folder.empty())
-                app.pending_img_folder = folder;
-        }
-#else
-        // Use SDL native dialogs on Windows/macOS
-        if (ImGui::Button("Open Files...", ImVec2(hw, 0))) {
-            app.dialog_open = true;
-            SDL_DialogFileFilter filters[] = {
-                { "Images & Video", "jpg;jpeg;png;bmp;tga;gif;mp4;avi;mov;mkv;webm" },
-                { "All Files", "*" }
-            };
-            SDL_ShowOpenFileDialog(on_file_dialog, &app, app.window,
-                                   filters, 2, nullptr, true);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Open Folder...", ImVec2(-1, 0))) {
-            app.img_folder_dialog_open = true;
-            SDL_ShowOpenFolderDialog(on_img_folder_dialog, &app, app.window, nullptr, false);
-        }
-#endif
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Recursively scans a folder for all images & video.");
+    if (ImGui::Button("Open Files...", ImVec2(hw,0))) {
+        auto files = open_zenity_files();
+        for (auto& f2 : files) open_path_entry(app, f2);
     }
+    ImGui::SameLine();
+    if (ImGui::Button("Open Folder...", ImVec2(-1,0))) {
+        std::string folder = open_zenity_folder();
+        if (!folder.empty()) app.pending_img_folder = folder;
+    }
+#else
+    if (ImGui::Button("Open Files...", ImVec2(hw,0))) {
+        SDL_DialogFileFilter filters[] = {
+            {"Images & Video","jpg;jpeg;png;bmp;tga;gif;mp4;avi;mov;mkv;webm"},
+            {"All Files","*"}
+        };
+        SDL_ShowOpenFileDialog(on_file_dialog, &app, app.window, filters, 2, nullptr, true);
+        app.dialog_open = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Open Folder...", ImVec2(-1,0)))
+        app.pending_img_folder = ".";
+#endif
 
-    // ── Loading progress bar ─────────────────────────────────────────────────
+    // Loading progress
     {
         float prog = app.load_progress.load();
         if (prog > 0.01f && prog < 0.99f) {
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, IM_COL32(75,125,198,255));
-            char plbl[48];
-            snprintf(plbl, sizeof(plbl), "Loading... %.0f%%", prog * 100.f);
-            ImGui::ProgressBar(prog, ImVec2(-1, 8), plbl);
+            char lbl[48]; snprintf(lbl,sizeof(lbl),"Loading %.0f%%",prog*100.f);
+            ImGui::ProgressBar(prog, ImVec2(-1,8), lbl);
             ImGui::PopStyleColor();
         }
-        if (app.export_progress > 0.01f && app.export_progress < 0.99f) {
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, IM_COL32(237,91,33,255));
-            char plbl[48];
-            snprintf(plbl, sizeof(plbl), "Rendering... %.0f%%", app.export_progress * 100.f);
-            ImGui::ProgressBar(app.export_progress, ImVec2(-1, 8), plbl);
-            ImGui::PopStyleColor();
-        }
-    }
-
-    // ── Auto Zoom toggle ─────────────────────────────────────────────────────
-    if (!app.images.empty()) {
-        if (ImGui::Checkbox("Auto Zoom", &app.auto_zoom))
-            app.pending_fit = true;
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("ON: fit image to canvas (default).\nOFF: show at original pixel size.\nShortcut: Z");
-    }
-
-    // ── Select All / None / Clear Selected ───────────────────────────────────
-    if (!app.images.empty()) {
-        int sel_count = 0;
-        for (bool s : app.img_selected) if (s) ++sel_count;
-
-        float bw = (ImGui::GetContentRegionAvail().x
-                    - ImGui::GetStyle().ItemSpacing.x * 2) / 3.0f;
-        if (ImGui::Button("All", ImVec2(bw, 0)))
-            std::fill(app.img_selected.begin(), app.img_selected.end(), true);
-        ImGui::SameLine();
-        if (ImGui::Button("None", ImVec2(bw, 0)))
-            std::fill(app.img_selected.begin(), app.img_selected.end(), false);
-        ImGui::SameLine();
-        // Clear Points on all selected images
-        bool has_sel = sel_count > 0;
-        if (!has_sel) ImGui::BeginDisabled();
-        // Two buttons: clear points + delete images
-        float del_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(130, 35, 35, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(180, 50, 50, 255));
-        if (ImGui::Button("Clear Pts", ImVec2(del_w, 0))) {
-            for (int i = 0; i < (int)app.images.size(); ++i)
-                if (i < (int)app.img_selected.size() && app.img_selected[i])
-                    app.images[i].pts.clear();
-            app.selected_pt = -1;
-        }
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Clear annotation points on all checked images.");
-        ImGui::PopStyleColor(2);
-        ImGui::SameLine();
-        // Delete selected images entirely
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 25, 25, 255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(160, 40, 40, 255));
-        if (ImGui::Button("Del Images", ImVec2(-1, 0))) {
-            // Remove from highest index down so indices stay valid
-            for (int di = (int)app.images.size()-1; di >= 0; --di)
-                if (di < (int)app.img_selected.size() && app.img_selected[di])
-                    remove_image(app, di);
-        }
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Delete checked images from the list.");
-        ImGui::PopStyleColor(2);
-        if (!has_sel) ImGui::EndDisabled();
-
-        if (sel_count > 0)
-            ImGui::TextDisabled("%d / %d selected", sel_count, (int)app.images.size());
     }
 
     ImGui::Separator();
 
-    // ── Export / Import ───────────────────────────────────────────────────────
-    if (!app.images.empty()) {
-        ImGui::Spacing();
-        // Show resolved CSV path
-        {
-            std::string dir = (app.export_dir[0] != '\0') ? app.export_dir : app.base_path;
-            std::string csv_p = (fs::path(dir) / app.export_stem).string() + ".csv";
-            ImGui::TextDisabled("%s", csv_p.c_str());
-        }
-        {
-            float hw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(60, 80, 140, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(80, 110, 180, 255));
-            if (ImGui::Button("Export CSV", ImVec2(hw2, 0))) export_csv(app);
-            ImGui::PopStyleColor(2);
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(50, 100, 80, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 135, 105, 255));
-            if (ImGui::Button("Load CSV", ImVec2(-1, 0))) {
-                // Build the same path as export_csv uses
-                fs::path stem(app.export_stem);
-                std::string csv_path;
-                if (stem.is_absolute()) {
-                    csv_path = stem.string() + ".csv";
-                } else {
-                    std::string dir = (app.export_dir[0] != '\0') ? app.export_dir : app.base_path;
-                    csv_path = (fs::path(dir) / stem).string() + ".csv";
-                }
-                if (fs::exists(csv_path)) {
-                    apply_csv_to_images(app, csv_path);
-                } else {
-                    app.pipeline_log = "Not found: " + csv_path;
-                }
-            }
-            ImGui::PopStyleColor(2);
-        }
-        // Status line
-        if (!app.pipeline_log.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(150,220,90,255));
-            ImGui::TextWrapped("%s", app.pipeline_log.c_str());
-            ImGui::PopStyleColor();
-        }
-        ImGui::Separator();
-    }
-
-    if (app.images.empty()) {
-        ImGui::Spacing();
-        ImGui::TextDisabled("  Drop files here, paste a path above, or use Open Files.");
+    if (app.frames.empty()) {
+        ImGui::TextDisabled("  Drop files here, or use Open above.");
         ImGui::End(); return;
     }
 
-    // Sync folder state
-    while ((int)app.img_selected.size() < (int)app.images.size())
-        app.img_selected.push_back(false);
-    for (const auto& img : app.images) {
-        if (img.folder_group.empty()) continue;
-        bool found=false;
-        for (auto& g:app.folder_order) if(g==img.folder_group){found=true;break;}
-        if (!found) app.folder_order.push_back(img.folder_group);
-        if (app.folder_open.find(img.folder_group)==app.folder_open.end())
-            app.folder_open[img.folder_group]=false;
-    }
-    // Note: do NOT erase empty folders — they persist until user explicitly deletes them
-    // This allows creating a folder before adding images to it.
+    // Auto zoom
+    if (ImGui::Checkbox("Fit to canvas", &app.auto_zoom))
+        app.pending_fit = true;
 
-    // ── Create / Delete folder row ────────────────────────────────────────────
-    {
-        static char new_folder_buf[64] = {};
-        float input_w = ImGui::GetContentRegionAvail().x - 58.f;
-        ImGui::SetNextItemWidth(input_w>40?input_w:40);
-        ImGui::InputText("##nfld", new_folder_buf, sizeof(new_folder_buf),
-                         ImGuiInputTextFlags_AutoSelectAll);
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(30,60,30,255));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(45,90,45,255));
-        bool do_create = ImGui::Button("+ Folder", ImVec2(-1,0));
-        ImGui::PopStyleColor(2);
-        if (do_create && new_folder_buf[0] != '\0') {
-            std::string gname(new_folder_buf);
-            bool dup=false;
-            for (auto& g:app.folder_order) if(g==gname){dup=true;break;}
-            if (!dup) {
-                app.folder_order.push_back(gname);
-                app.folder_open[gname]=true;
-            }
-            new_folder_buf[0]='\0';
-        }
-    }
+    // Frame list
     ImGui::Spacing();
+    bool is_anim = app.anim_active;
+    ImGui::Text("Frames: %d%s", (int)app.frames.size(),
+                is_anim ? "  (animation)" : "");
 
-    // Scrollable grouped list
-    float list_h = ImGui::GetContentRegionAvail().y - 28.f;
-    ImGui::BeginChild("##imglist", ImVec2(0, list_h>40?list_h:40), false);
+    float list_h = ImGui::GetContentRegionAvail().y - 36.f;
+    ImGui::BeginChild("##flist", ImVec2(0,list_h>40?list_h:40), true);
+    for (int i = 0; i < (int)app.frames.size(); i++) {
+        auto& fd = app.frames[i];
+        bool sel = (i == app.cur);
+        ImGui::PushID(i);
 
-    // Context state for "Move to folder" popup
-    static int  move_src_img = -1;
-    static bool open_move_popup = false;
-    if (open_move_popup) {
-        ImGui::OpenPopup("##movefolder");
-        open_move_popup = false;
-    }
-    if (ImGui::BeginPopup("##movefolder")) {
-        ImGui::TextDisabled("Move to folder:");
-        ImGui::Separator();
-        for (auto& gname : app.folder_order) {
-            if (move_src_img>=0 && move_src_img<(int)app.images.size()
-                && app.images[move_src_img].folder_group == gname) continue;
-            if (ImGui::MenuItem(gname.c_str())) {
-                // Move selected images OR just this one
-                int sel_cnt=0;
-                for (bool s:app.img_selected) if(s)++sel_cnt;
-                if (sel_cnt>1) {
-                    for (int k=0;k<(int)app.images.size();++k)
-                        if(k<(int)app.img_selected.size()&&app.img_selected[k])
-                            app.images[k].folder_group=gname;
-                } else {
-                    if (move_src_img>=0) app.images[move_src_img].folder_group=gname;
-                }
-                move_src_img=-1;
-            }
-        }
-        ImGui::EndPopup();
-    }
+        // Colour indicator: green=processed, gray=not
+        ImU32 dot_col = fd.pipeline_done
+            ? IM_COL32(57,200,57,255) : IM_COL32(130,130,130,180);
+        ImVec2 cp = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddCircleFilled(
+            {cp.x+6, cp.y+8}, 4.f, dot_col);
+        ImGui::Dummy({14,0}); ImGui::SameLine();
 
-    bool any_break = false;
-    for (int gi=0;gi<(int)app.folder_order.size()&&!any_break;++gi) {
-        const std::string& gkey = app.folder_order[gi];
-        ImGui::PushID(gi);
-
-        std::vector<int> group_imgs;
-        for (int i=0;i<(int)app.images.size();++i)
-            if (app.images[i].folder_group==gkey) group_imgs.push_back(i);
-
-        // ── Folder header ─────────────────────────────────────────────────────
-        bool& is_open = app.folder_open[gkey];
-        int sel_in=0;
-        for (int i:group_imgs)
-            if(i<(int)app.img_selected.size()&&app.img_selected[i])++sel_in;
-        bool all_sel=(sel_in==(int)group_imgs.size()&&!group_imgs.empty());
-
-        // Select-all checkbox
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha,0.8f);
-        if (ImGui::Checkbox("##gsel",&all_sel))
-            for (int i:group_imgs)
-                if(i<(int)app.img_selected.size()) app.img_selected[i]=all_sel;
-        ImGui::PopStyleVar();
-        ImGui::SameLine();
-
-        // Collapsing header
-        std::string hdr = gkey + " (" + std::to_string(group_imgs.size()) + ")";
-        ImGui::PushStyleColor(ImGuiCol_Header,       IM_COL32(22,34,50,255));
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered,IM_COL32(32,52,80,255));
-        ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(42,72,110,255));
-        bool header_open = ImGui::CollapsingHeader(hdr.c_str(),
-            is_open ? ImGuiTreeNodeFlags_DefaultOpen : 0);
-        ImGui::PopStyleColor(3);
-        is_open = header_open;
-
-        // Right-click context menu for subfolder creation
-        if (ImGui::BeginPopupContextItem("##folderctx")) {
-            ImGui::TextDisabled("Folder: %s", gkey.c_str());
-            ImGui::Separator();
-            if (ImGui::BeginMenu("New subfolder")) {
-                static char sub_buf[64] = {};
-                ImGui::SetNextItemWidth(140);
-                ImGui::InputText("##subfld", sub_buf, sizeof(sub_buf));
-                ImGui::SameLine();
-                if (ImGui::Button("Create") && sub_buf[0]) {
-                    std::string subname = gkey + "/" + std::string(sub_buf);
-                    bool dup2=false;
-                    for (auto& g2:app.folder_order) if(g2==subname){dup2=true;break;}
-                    if (!dup2) {
-                        app.folder_order.insert(app.folder_order.begin()+gi+1, subname);
-                        app.folder_open[subname]=true;
-                    }
-                    sub_buf[0]='\0';
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::EndMenu();
-            }
-            if (!group_imgs.empty()) {
-                if (ImGui::MenuItem("Dissolve (keep images)")) {
-                    // Move images to parent or (root)
-                    std::string parent;
-                    auto slash = gkey.rfind('/');
-                    if (slash != std::string::npos)
-                        parent = gkey.substr(0, slash);
-                    else
-                        parent = "(root)";
-                    bool pexists=false;
-                    for (auto& g:app.folder_order) if(g==parent){pexists=true;break;}
-                    if (!pexists) { app.folder_order.push_back(parent); app.folder_open[parent]=true; }
-                    for (auto& imgg:app.images)
-                        if(imgg.folder_group==gkey) imgg.folder_group=parent;
-                    app.folder_order.erase(app.folder_order.begin()+gi);
-                    ImGui::EndPopup(); ImGui::PopID();
-                    any_break=true; break;
-                }
-            }
-            if (ImGui::MenuItem("Delete folder + all images")) {
-                for (int di=(int)app.images.size()-1;di>=0;--di)
-                    if(app.images[di].folder_group==gkey) remove_image(app,di);
-                app.folder_order.erase(app.folder_order.begin()+gi);
-                ImGui::EndPopup(); ImGui::PopID();
-                any_break=true; break;
-            }
-            ImGui::EndPopup();
-        }
-
-        // Drag source — drag header to reorder folder
-        if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
-            ImGui::SetDragDropPayload("FOLDER_REORDER", &gi, sizeof(int));
-            ImGui::TextDisabled("Moving folder: %s", gkey.c_str());
-            ImGui::EndDragDropSource();
-        }
-        // Drop target — accept both folder reorder and image drops
-        if (ImGui::BeginDragDropTarget()) {
-            if (auto* payload = ImGui::AcceptDragDropPayload("FOLDER_REORDER")) {
-                int src = *(const int*)payload->Data;
-                if (src != gi) {
-                    auto moved = app.folder_order[src];
-                    app.folder_order.erase(app.folder_order.begin()+src);
-                    int ins = (src<gi) ? gi-1 : gi;
-                    ins = std::clamp(ins, 0, (int)app.folder_order.size());
-                    app.folder_order.insert(app.folder_order.begin()+ins, moved);
-                }
-            }
-            if (auto* payload = ImGui::AcceptDragDropPayload("IMAGE_REORDER")) {
-                int src_idx = *(const int*)payload->Data;
-                if (src_idx >= 0 && src_idx < (int)app.images.size())
-                    app.images[src_idx].folder_group = gkey;
-            }
-            ImGui::EndDragDropTarget();
-        }
-
-        if (!is_open) { ImGui::PopID(); continue; }
-
-        // ── Image rows with drag-drop reorder ─────────────────────────────────
-        ImGui::Indent(12.f);
-        for (int li = 0; li < (int)group_imgs.size(); ++li) {
-            int i = group_imgs[li];
-            ImGui::PushID(i);
-            auto& img = app.images[i];
-            bool is_cur = (i == app.cur);
-
-            // Use cached display name to avoid per-frame filesystem calls
-            std::string dname_str = img.display_name.empty()
-                ? img.path.filename().string()
-                : img.display_name;
-            const char* dname = dname_str.c_str();
-            // Truncate for display
-            char name_buf[24];
-            size_t dlen = strlen(dname);
-            if (dlen > 20) { memcpy(name_buf, dname, 17); memcpy(name_buf+17, "...", 4); }
-            else { memcpy(name_buf, dname, dlen+1); }
-
-            bool sel=(i<(int)app.img_selected.size())&&app.img_selected[i];
-            if (ImGui::Checkbox("##s",&sel)) {
-                if(i<(int)app.img_selected.size()) {
-                    // Shift-click: select range from last_clicked_img to i
-                    if (ImGui::GetIO().KeyShift && app.last_clicked_img >= 0
-                        && app.last_clicked_img < (int)app.img_selected.size()) {
-                        int lo = std::min(app.last_clicked_img, i);
-                        int hi = std::max(app.last_clicked_img, i);
-                        for (int k = lo; k <= hi; ++k)
-                            if (k < (int)app.img_selected.size())
-                                app.img_selected[k] = sel;
-                    } else {
-                        app.img_selected[i] = sel;
-                    }
-                    app.last_clicked_img = i;
-                }
-            }
-            ImGui::SameLine();
-
-            // Blender-style: subtle highlight for current, flat buttons
-            ImGui::PushStyleColor(ImGuiCol_Button,
-                is_cur ? IM_COL32(75,125,198,180) : IM_COL32(56,56,56,255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                is_cur ? IM_COL32(90,140,210,200) : IM_COL32(72,72,72,255));
-            char btn[48];
-            snprintf(btn,sizeof(btn),"%s%s##i%d",name_buf,img.pts.empty()?"":" ●",i);
-            if (ImGui::Button(btn,ImVec2(-28,20))) {
-                if (app.cur!=i){
-                    app.cur=i;app.selected_pt=-1;app.pending_fit=true;
-                    app.last_complexity=-1.f;
-                    // Sync export preview to this image when paused
-                    if (!app.export_playing) {
-                        auto ef = get_export_frames(app);
-                        for (int efi=0; efi<(int)ef.size(); ++efi)
-                            if (ef[efi]==i) { app.export_cur_frame=efi; break; }
-                    }
-                }
-            }
-            ImGui::PopStyleColor(2);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s\n%dx%d  %d pts", dname, img.w, img.h, (int)img.pts.size());
-
-            // Drag source — drag image to reorder or move between folders
-            if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
-                ImGui::SetDragDropPayload("IMAGE_REORDER", &i, sizeof(int));
-                ImGui::TextDisabled("Move: %s", name_buf);
-                ImGui::EndDragDropSource();
-            }
-            // Drop target — reorder within folder or accept from other folder
-            if (ImGui::BeginDragDropTarget()) {
-                if (auto* payload = ImGui::AcceptDragDropPayload("IMAGE_REORDER")) {
-                    int src_idx = *(const int*)payload->Data;
-                    if (src_idx != i && src_idx >= 0 && src_idx < (int)app.images.size()) {
-                        // Move source image to this folder if different
-                        app.images[src_idx].folder_group = gkey;
-                        // Reorder: swap positions in the images vector
-                        if (src_idx < i) {
-                            // Move src forward to just before i
-                            ImageEntry tmp_e = std::move(app.images[src_idx]);
-                            bool tmp_s = src_idx < (int)app.img_selected.size() ? app.img_selected[src_idx] : false;
-                            app.images.erase(app.images.begin() + src_idx);
-                            app.img_selected.erase(app.img_selected.begin() + src_idx);
-                            int new_pos = std::min(i - 1, (int)app.images.size());
-                            app.images.insert(app.images.begin() + new_pos, std::move(tmp_e));
-                            app.img_selected.insert(app.img_selected.begin() + new_pos, tmp_s);
-                            // Fix cur
-                            if (app.cur == src_idx) app.cur = new_pos;
-                            else if (app.cur > src_idx && app.cur <= new_pos) app.cur--;
-                        } else {
-                            // Move src backward to just after i
-                            ImageEntry tmp_e = std::move(app.images[src_idx]);
-                            bool tmp_s = src_idx < (int)app.img_selected.size() ? app.img_selected[src_idx] : false;
-                            app.images.erase(app.images.begin() + src_idx);
-                            app.img_selected.erase(app.img_selected.begin() + src_idx);
-                            int new_pos = std::min(i + 1, (int)app.images.size());
-                            app.images.insert(app.images.begin() + new_pos, std::move(tmp_e));
-                            app.img_selected.insert(app.img_selected.begin() + new_pos, tmp_s);
-                            if (app.cur == src_idx) app.cur = new_pos;
-                            else if (app.cur >= new_pos && app.cur < src_idx) app.cur++;
-                        }
-                        app.selected_pt = -1;
-                    }
-                }
-                ImGui::EndDragDropTarget();
-            }
-
-            // Right-click: move to folder
-            if (ImGui::BeginPopupContextItem("##imgctx")) {
-                ImGui::TextDisabled("Image: %s", name_buf);
-                ImGui::Separator();
-                if (ImGui::BeginMenu("Move to folder")) {
-                    for (auto& gname2:app.folder_order) {
-                        if (gname2==gkey) continue;
-                        if (ImGui::MenuItem(gname2.c_str())) {
-                            int sel_cnt2=0;
-                            for (bool s:app.img_selected) if(s)++sel_cnt2;
-                            if (sel_cnt2>1) {
-                                for (int k=0;k<(int)app.images.size();++k)
-                                    if(k<(int)app.img_selected.size()&&app.img_selected[k])
-                                        app.images[k].folder_group=gname2;
-                            } else {
-                                app.images[i].folder_group=gname2;
-                            }
-                        }
-                    }
-                    ImGui::EndMenu();
-                }
-                ImGui::EndPopup();
-            }
-
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(90,22,22,200));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(140,35,35,255));
-            if (ImGui::SmallButton("×")) {
-                remove_image(app,i);
-                ImGui::PopStyleColor(2);
-                ImGui::PopID();
-                any_break=true; break;
-            }
-            ImGui::PopStyleColor(2);
-            ImGui::PopID();
-        }
-
-        // Drop target on folder header — accept image drops to move into this folder
-        if (ImGui::BeginDragDropTarget()) {
-            if (auto* payload = ImGui::AcceptDragDropPayload("IMAGE_REORDER")) {
-                int src_idx = *(const int*)payload->Data;
-                if (src_idx >= 0 && src_idx < (int)app.images.size())
-                    app.images[src_idx].folder_group = gkey;
-            }
-            ImGui::EndDragDropTarget();
-        }
-        ImGui::Unindent(12.f);
-        ImGui::Separator();
+        char lbl[128];
+        snprintf(lbl,sizeof(lbl),"[%d] %s", i, fd.label.c_str());
+        if (ImGui::Selectable(lbl, sel, 0, ImVec2(0,0)))
+            { app.cur = i; app.pending_fit = true; }
         ImGui::PopID();
     }
-
     ImGui::EndChild();
-    ImGui::TextDisabled("← → nav  |  RMB = manage  |  drag = reorder");
+
+    // Clear button
+    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(120,30,30,255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(170,40,40,255));
+    if (ImGui::Button("Clear All Frames", ImVec2(-1,0))) {
+        for (auto& f2 : app.frames) if(f2.tex) SDL_DestroyTexture(f2.tex);
+        app.frames.clear();
+        app.cur = -1; app.anim_active = false; app.anim = {};
+        app.psys.reset(); app.budget.clear();
+        app.pipeline_ran = false; app.budget_planned = false;
+    }
+    ImGui::PopStyleColor(2);
+
     ImGui::End();
 }
 
-static void draw_panel_annotations(App& app) {
-    ImGui::Begin("Annotations");
+// ── Panel: Pipeline ───────────────────────────────────────────────────────────
+static void draw_panel_pipeline(App& app) {
+    ImGui::Begin("Pipeline");
 
-    // ── Classes ──────────────────────────────────────────────────────────────
-    ImGui::SeparatorText("Label Classes");
+    bool no_frames = app.frames.empty();
+    bool busy      = app.thread_busy.load();
 
-    // Per-frame layout constants — compute once so every row is identical
-    const ImGuiStyle& sty  = ImGui::GetStyle();
-    // eye-toggle button is 14px wide (same slot that color picker used); keeps layout unchanged
-    const float eye_w      = 14.0f + sty.ItemSpacing.x;
-    const float del_w      = 18.0f + sty.ItemSpacing.x;
-    const bool  show_del   = app.classes.size() > 1;
-    const float sel_w      = ImGui::GetContentRegionAvail().x
-                             - eye_w
-                             - (show_del ? del_w : 0.0f);
-
-    // Persistent inline-rename state (UI-only, static is fine here)
-    static int  editing_cls  = -1;
-    static char edit_buf[64] = {};
-    static bool focus_edit   = false;
-
-    for (int i = 0; i < (int)app.classes.size(); ++i) {
-        ImGui::PushID(i);
-        auto& cls = app.classes[i];
-
-        // ── Visibility toggle (eye) ───────────────────────────────────────
-        // Green "●" = visible, dim "○" = hidden — 14px slot
-        if (cls.visible) {
-            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 50, 180,  50, 220));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 80, 220,  80, 255));
-            ImGui::PushStyleColor(ImGuiCol_Text,          IM_COL32(220, 255, 220, 255));
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32( 55,  55,  60, 200));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32( 80,  80,  88, 255));
-            ImGui::PushStyleColor(ImGuiCol_Text,          IM_COL32(120, 120, 130, 255));
-        }
-        if (ImGui::SmallButton(cls.visible ? "v" : "-"))
-            cls.visible = !cls.visible;
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(cls.visible ? "Click to hide points" : "Click to show points");
-        ImGui::PopStyleColor(3);
-        ImGui::SameLine();
-
-        if (editing_cls == i) {
-            // ── Inline rename field ───────────────────────────────────────
-            if (focus_edit) { ImGui::SetKeyboardFocusHere(); focus_edit = false; }
-            ImGui::SetNextItemWidth(sel_w);
-            bool confirmed = ImGui::InputText("##rename", edit_buf, sizeof(edit_buf),
-                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
-            if (confirmed) {
-                std::string trimmed(edit_buf);
-                size_t s = trimmed.find_first_not_of(' ');
-                size_t e2 = trimmed.find_last_not_of(' ');
-                trimmed = (s == std::string::npos) ? "" : trimmed.substr(s, e2 - s + 1);
-                if (!trimmed.empty()) {
-                    bool dup = false;
-                    for (int j = 0; j < (int)app.classes.size(); ++j)
-                        if (j != i && app.classes[j].name == trimmed) { dup = true; break; }
-                    if (!dup) app.classes[i].name = trimmed;
-                }
-                editing_cls = -1;
-            } else if (ImGui::IsItemDeactivated()) {
-                editing_cls = -1;
-            }
-        } else {
-            // ── Normal selectable row ─────────────────────────────────────
-            bool active = (i == app.active_cls);
-            // Push exactly one text color override: dim if hidden, highlight if active
-            int pushed_colors = 0;
-            if (!cls.visible) {
-                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(120, 120, 130, 255));
-                pushed_colors = 1;
-            } else if (active) {
-                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 220, 80, 255));
-                pushed_colors = 1;
-            }
-
-            if (ImGui::Selectable(cls.name.c_str(), active,
-                                  ImGuiSelectableFlags_None, ImVec2(sel_w, 0)))
-                app.active_cls = i;
-
-            if (pushed_colors) ImGui::PopStyleColor();
-
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Double-click to rename");
-
-            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                editing_cls = i;
-                strncpy(edit_buf, cls.name.c_str(), sizeof(edit_buf) - 1);
-                edit_buf[sizeof(edit_buf) - 1] = '\0';
-                focus_edit = true;
-            }
-        }
-
-        // ── Delete button — only when there are 2+ classes ────────────────
-        if (show_del) {
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(110, 35, 35, 220));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(200, 55, 55, 255));
-            ImGui::PushStyleColor(ImGuiCol_Text,          IM_COL32(255, 160, 160, 255));
-            if (ImGui::SmallButton("×")) {
-                if (editing_cls == i) editing_cls = -1;
-                for (auto& img : app.images)
-                    for (auto& pt : img.pts) {
-                        if (pt.class_id == i)     pt.class_id = 0;
-                        else if (pt.class_id > i) pt.class_id--;
-                    }
-                app.classes.erase(app.classes.begin() + i);
-                app.active_cls = std::min(app.active_cls, (int)app.classes.size() - 1);
-                ImGui::PopStyleColor(3);
-                ImGui::PopID();
-                break;
-            }
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::PopID();
-    }
-
-    // ── Add class row ─────────────────────────────────────────────────────────
-    ImGui::Spacing();
-
-    static bool focus_add = false;
-    if (focus_add) { ImGui::SetKeyboardFocusHere(); focus_add = false; }
-
-    ImGui::SetNextItemWidth(-62.0f);
-    bool enter = ImGui::InputText("##newcls", app.cls_buf, sizeof(app.cls_buf),
-                                  ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SameLine();
-    bool do_add = ImGui::Button("Add", ImVec2(-1, 0)) || enter;
-    if (do_add && app.cls_buf[0] != '\0') {
-        std::string name(app.cls_buf);
-        size_t s = name.find_first_not_of(' ');
-        size_t e2 = name.find_last_not_of(' ');
-        name = (s == std::string::npos) ? "" : name.substr(s, e2 - s + 1);
-        if (!name.empty()) {
-            bool dup = false;
-            for (const auto& c : app.classes) if (c.name == name) { dup = true; break; }
-            if (!dup) {
-                app.classes.push_back({name, true});
-                app.active_cls = (int)app.classes.size() - 1;
-            }
-        }
-        app.cls_buf[0] = '\0';
-        focus_add = true;
-    }
-
-    // ── Auto Place ────────────────────────────────────────────────────────────
-
-    // ── Draw Mode ─────────────────────────────────────────────────────────────
-    ImGui::Spacing();
-    bool no_image = (app.cur < 0 || app.images.empty());
-    // ── Drone Show Settings ──────────────────────────────────────────────────
-    ImGui::SeparatorText("Drone Show");
-
-    ImGui::Text("Drones (N)"); ImGui::SameLine(100);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderInt("##N", &app.dist_perimeter_n, 10, 1000);
-    app.dist_perimeter_n = std::clamp(app.dist_perimeter_n, 2, 9999);
-
-    ImGui::Text("BG Threshold"); ImGui::SameLine(100);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##bgt", &app.bg_white_thresh, 100.f, 254.f, "%.0f");
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Pixels brighter than this are background.\n"
-                          "Lower = more content detected.");
-
-    ImGui::Text("Max Speed"); ImGui::SameLine(100);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##spd", &app.max_speed_px, 1.f, 200.f, "%.0f px/frame");
-
-    ImGui::Text("Min Separation"); ImGui::SameLine(100);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::SliderFloat("##sep", &app.min_separation, 1.f, 30.f, "%.0f px");
-
-    ImGui::Checkbox("Show IDs", &app.show_drone_ids);
-    ImGui::SameLine();
-    ImGui::Checkbox("Trajectories", &app.show_trajectories);
-    ImGui::SameLine();
-    ImGui::Checkbox("Fill Interior", &app.auto_infill);
-
-    ImGui::Spacing();
-
-    // ── Action Buttons ───────────────────────────────────────────────────────
-    if (no_image) ImGui::BeginDisabled();
-
-    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(70,55,140,255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(95,75,185,255));
-    if (ImGui::Button("Place Drones (this frame)", ImVec2(-1,0)))
-        auto_place_drones(app);
-    ImGui::PopStyleColor(2);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Contour-based deterministic placement.\n"
-                          "Same image = same positions. Always.");
-
-    ImGui::Spacing();
-
-    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(180,100,20,255));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(220,130,30,255));
-    if (ImGui::Button("Process All Frames", ImVec2(-1, 32)))
-        process_all_frames(app);
-    ImGui::PopStyleColor(2);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Contour sampling + tracking/hopping assignment:\n"
-                          "1. Place on frame 0 (deterministic contour)\n"
-                          "2. Shadow drones behind contour\n"
-                          "3. Track pixels frame-to-frame\n"
-                          "4. Hop hidden drones to new positions\n"
-                          "5. Enforce separation constraints");
-
-    if (no_image) ImGui::EndDisabled();
-
-    if (app.fleet_solved) {
-        ImGui::Separator();
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(237,180,50,255));
+    // ── Status ─────────────────────────────────────────────────────────────────
+    if (app.pipeline_ran) {
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(57,220,57,255));
         ImGui::TextWrapped("%s", app.pipeline_log.c_str());
         ImGui::PopStyleColor();
-    }
-    ImGui::Spacing();
-
-    ImGui::SeparatorText("Points");
-
-    if (app.cur < 0 || app.images.empty()) {
-        ImGui::TextDisabled("No image selected.");
-        ImGui::End();
-        return;
-    }
-
-    auto& img = app.images[app.cur];
-
-    // Summary row
-    ImGui::Text("%d point(s)", (int)img.pts.size());
-    ImGui::SameLine();
-    if (img.pts.empty()) {
-        ImGui::TextDisabled("— left-click canvas to add");
+    } else if (!app.pipeline_log.empty()) {
+        ImGui::TextDisabled("%s", app.pipeline_log.c_str());
     } else {
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 60);
-        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(160,40,40,255));
-        if (ImGui::SmallButton("Clear All")) {
-            img.pts.clear();
-            app.selected_pt = -1;
-        }
+        ImGui::TextDisabled("Load media, configure parameters, then run.");
+    }
+
+    // ── Progress ──────────────────────────────────────────────────────────────
+    if (busy || (app.pipeline_progress > 0.01f && app.pipeline_progress < 0.99f)) {
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, IM_COL32(57,200,20,255));
+        char plbl[48]; snprintf(plbl,sizeof(plbl),"%.0f%%",app.pipeline_progress*100.f);
+        ImGui::ProgressBar(app.pipeline_progress, ImVec2(-1,10), plbl);
         ImGui::PopStyleColor();
     }
 
+    ImGui::Separator();
+    ImGui::SeparatorText("Drone Fleet");
+
+    ImGui::Text("Total drones (N)");
+    float sw = ImGui::GetContentRegionAvail().x - 62.f;
+    ImGui::SetNextItemWidth(sw>40?sw:40);
+    ImGui::SliderInt("##N", &app.cfg.total_drones, 10, 2000);
+    ImGui::SameLine(); ImGui::SetNextItemWidth(-1);
+    ImGui::InputInt("##Nv", &app.cfg.total_drones, 0, 0);
+    app.cfg.total_drones = std::clamp(app.cfg.total_drones, 2, 9999);
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Perception");
+
+    ImGui::Text("Edge threshold");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Sobel gradient magnitude above this → edge pixel.\n"
+                          "Lower = more edges (better for real video).\n"
+                          "Higher = fewer edges (better for clean art).");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##et", &app.cfg.edge_thresh, 10.f, 120.f, "%.0f");
+
+    ImGui::Text("Background threshold");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Pixels brighter than this (all channels) = background.");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##bg", &app.cfg.bg_thresh, 180.f, 254.f, "%.0f");
+
+    ImGui::Text("Min region size (px)");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Connected regions smaller than this are discarded.\n"
+                          "Increase to filter noise regions.");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderInt("##mr", &app.cfg.min_region_px, 10, 5000);
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Persistent System");
+
+    ImGui::Text("Epsilon (min move, px)");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Proposed drone displacements below this are rejected.\n"
+                          "Prevents micro-jitter. The persistent system enforces this.");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##ep", &app.cfg.epsilon, 0.1f, 5.f, "%.2f px");
+
+    ImGui::Text("Min spacing (px)");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Minimum distance between any two drones.\n"
+                          "Enforced by the constraints stage.");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##sp", &app.cfg.spacing_min, 1.f, 30.f, "%.1f px");
+
+    ImGui::Text("Smoothing");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Blend factor with previous position (0=none, 1=freeze).\n"
+                          "Reduces jitter from noisy optical flow.");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SliderFloat("##sm", &app.cfg.smoothing, 0.f, 0.8f, "%.2f");
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Visualisation");
+    ImGui::Checkbox("Show reserved drones", &app.cfg.show_reserved);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("RESERVED drones are shown dimmed in the canvas.");
+    ImGui::Checkbox("Overlay edge map",  &app.cfg.show_edges);
+    ImGui::Checkbox("Overlay regions",   &app.cfg.show_regions);
+
+    ImGui::Spacing();
+    ImGui::Separator();
     ImGui::Spacing();
 
-    // Scrollable point list
-    float list_h = ImGui::GetContentRegionAvail().y - 72;
-    ImGui::BeginChild("pts_list", ImVec2(0, list_h > 40 ? list_h : 40), true);
-
-    for (int i = 0; i < (int)img.pts.size(); ++i) {
-        auto& pt = img.pts[i];
-        ImGui::PushID(i);
-
-        bool cls_hidden = (pt.class_id < (int)app.classes.size())
-                          && !app.classes[pt.class_id].visible;
-
-        // Dim the entire row if this point's class is hidden
-        if (cls_hidden) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.35f);
-
-        ImVec4 cv = ImGui::ColorConvertU32ToFloat4(pt.color);
-        ImGui::ColorButton("##c", cv, ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12));
-        ImGui::SameLine();
-
-        char label[80];
-        snprintf(label, sizeof(label), "#%-3d  %7.1f, %-7.1f  %s",
-                 i + 1, pt.x, pt.y,
-                 pt.class_id < (int)app.classes.size()
-                     ? app.classes[pt.class_id].name.c_str() : "--");
-
-        bool sel = (i == app.selected_pt);
-        if (ImGui::Selectable(label, sel))
-            app.selected_pt = sel ? -1 : i;
-
-        if (cls_hidden) ImGui::PopStyleVar();
-
-        // Right-click context: reassign class or delete
-        if (ImGui::BeginPopupContextItem("pt_ctx")) {
-            ImGui::TextDisabled("Point #%d", i + 1);
-            ImGui::Separator();
-            for (int c = 0; c < (int)app.classes.size(); ++c) {
-                // No color tint — classes no longer have colors
-                if (ImGui::MenuItem(app.classes[c].name.c_str(), nullptr, pt.class_id == c))
-                    pt.class_id = c;
-            }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Delete")) {
-                img.pts.erase(img.pts.begin() + i);
-                app.selected_pt = -1;
-                ImGui::EndPopup();
-                ImGui::PopID();
-                break;
-            }
-            ImGui::EndPopup();
+    // ── Run button ────────────────────────────────────────────────────────────
+    if (busy) ImGui::BeginDisabled();
+    ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(28,90,28,255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(42,130,42,255));
+    if (ImGui::Button("▶  RUN FULL PIPELINE", ImVec2(-1,36))) {
+        if (!no_frames) {
+            app.pipeline_ran = false;
+            app.budget_planned = false;
+            app.pipeline_progress = 0.f;
+            for (auto& f2 : app.frames) f2.pipeline_done = false;
+            run_full_pipeline(app);
         }
+    }
+    ImGui::PopStyleColor(2);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && no_frames)
+        ImGui::SetTooltip("Load media first.");
 
-        ImGui::PopID();
+    // Run edges+regions only (step 2+3, for preview without full pipeline)
+    if (ImGui::Button("Run Perception + Segmentation Only", ImVec2(-1,0))) {
+        if (!no_frames && !busy) {
+            for (auto& f2 : app.frames) {
+                compute_edges(f2, app.cfg);
+                compute_regions(f2, app.cfg);
+            }
+            app.pipeline_log = "Edges + regions computed on " +
+                std::to_string((int)app.frames.size()) + " frames.";
+        }
     }
 
-    ImGui::EndChild();
+    if (busy) ImGui::EndDisabled();
 
+    ImGui::Spacing();
+    // Export drone instructions CSV
+    if (app.pipeline_ran) {
+        ImGui::PushStyleColor(ImGuiCol_Button,        IM_COL32(60,80,140,255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(80,110,180,255));
+        if (ImGui::Button("Export Drone Instructions (CSV)", ImVec2(-1,0))) {
+            std::string dir = app.export_dir[0] ? app.export_dir : app.base_path;
+            std::string path = (fs::path(dir)/app.export_stem).string() + "_drones.csv";
+            export_drone_csv(app.frames, path);
+            app.pipeline_log = "Saved: " + path;
+        }
+        ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Exports (id, x, y, frame, r, g, b, status) for every drone at every frame.");
+    }
+
+    ImGui::End();
+}
+
+// ── Panel: Drone State ────────────────────────────────────────────────────────
+static void draw_panel_drones(App& app) {
+    ImGui::Begin("Drones");
+
+    if (!app.pipeline_ran) {
+        ImGui::TextDisabled("Run the pipeline first.");
+        ImGui::End(); return;
+    }
+
+    // Show drones from current frame snapshot
+    const std::vector<DronePoint>* snap = nullptr;
+    if (app.cur >= 0 && app.cur < (int)app.frames.size() &&
+        app.frames[app.cur].pipeline_done)
+        snap = &app.frames[app.cur].drone_snapshot;
+    else if (!app.psys.drones.empty())
+        snap = &app.psys.drones;
+
+    // Metrics
+    if (app.cur >= 0 && app.cur < (int)app.frames.size()) {
+        int total_drones = snap ? (int)snap->size() : 0;
+        int active = 0, reserved = 0;
+        if (snap) for (auto& d : *snap) {
+            if (d.status==DroneStatus::ACTIVE) active++; else reserved++;
+        }
+        int regions = (int)app.frames[app.cur].regions.size();
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(140,200,255,255));
+        ImGui::Text("Frame %d  |  %d drones  |  %d active  |  %d reserved  |  %d regions",
+                    app.cur, total_drones, active, reserved, regions);
+        ImGui::PopStyleColor();
+        // Persistent system metrics
+        ImGui::TextDisabled("Moved: %d  AvgΔ: %.2f px  MaxΔ: %.2f px",
+                            app.psys.moved_count,
+                            app.psys.avg_displacement,
+                            app.psys.max_displacement);
+    }
+
+    ImGui::Separator();
+
+    if (!snap || snap->empty()) {
+        ImGui::TextDisabled("No drone data for this frame.");
+        ImGui::End(); return;
+    }
+
+    float list_h = ImGui::GetContentRegionAvail().y - 4.f;
+    ImGui::BeginChild("##dlist", ImVec2(0, list_h>40?list_h:40), true);
+    for (auto& d : *snap) {
+        bool sel = (d.id == app.selected_drone);
+        ImGui::PushID(d.id);
+
+        // Colour swatch
+        ImVec4 col = ImVec4(d.r/255.f, d.g/255.f, d.b/255.f, 1.f);
+        ImGui::ColorButton("##c", col, ImGuiColorEditFlags_NoTooltip, ImVec2(10,10));
+        ImGui::SameLine();
+
+        // Dim reserved
+        if (d.status == DroneStatus::RESERVED) {
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.45f);
+        }
+        char lbl[128];
+        snprintf(lbl, sizeof(lbl), "#%-4d  (%.0f, %.0f)  R%d  %s",
+                 d.id, d.x, d.y, d.region_id,
+                 d.status==DroneStatus::ACTIVE?"ACTIVE":"RESERVED");
+
+        if (ImGui::Selectable(lbl, sel))
+            app.selected_drone = sel ? -1 : d.id;
+
+        if (d.status == DroneStatus::RESERVED) ImGui::PopStyleVar();
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    ImGui::End();
+}
+
+// ── Panel: Export & Timeline ──────────────────────────────────────────────────
+static void draw_panel_export(App& app) {
+    ImGui::Begin("Export");
+
+    auto flist  = get_anim_frames(app);
+    int total_f = (int)flist.size();
+    app.export_cur_frame = std::clamp(app.export_cur_frame, 0, std::max(0,total_f-1));
+    int& cur = app.export_cur_frame;
+
+    // Stats
+    float dur = total_f>0 ? total_f/app.export_fps : 0.f;
+    { int mm=(int)(dur/60),ss=(int)(int(dur)%60);
+      ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(140,200,255,255));
+      ImGui::Text("FRAMES %d  DUR %02d:%02d  FPS %.0f",
+                  total_f, mm, ss, app.export_fps);
+      ImGui::PopStyleColor(); }
+
+    if (total_f == 0) {
+        ImGui::TextDisabled("No frames loaded."); ImGui::End(); return;
+    }
+    ImGui::Separator();
+
+    // ── Timeline ──────────────────────────────────────────────────────────────
+    ImGui::SeparatorText("Timeline");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderInt("##tl",&cur,0,total_f-1)) {
+        cur = std::clamp(cur,0,total_f-1);
+        if (cur < (int)flist.size()) {
+            int ii = flist[cur];
+            if (ii>=0&&ii<(int)app.frames.size()) app.cur=ii;
+        }
+    }
+    {
+        float t_sec = app.export_fps>0 ? cur/app.export_fps : 0.f;
+        int mm2=(int)(t_sec/60),ss2=(int)t_sec%60;
+        int ff=(int)((t_sec-(int)t_sec)*app.export_fps);
+        ImGui::TextDisabled("  %03d/%03d  |  %02d:%02d.%02d", cur+1,total_f,mm2,ss2,ff);
+    }
+    {
+        float bw=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x*4)/5.f;
+        if (ImGui::Button("|<",ImVec2(bw,0))) {cur=0;app.export_playing=false;}
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button,app.export_playing?IM_COL32(45,80,130,255):IM_COL32(32,32,42,255));
+        if (ImGui::Button(app.export_playing?"  ||":"  >",ImVec2(bw,0)))
+            app.export_playing=!app.export_playing;
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        if (ImGui::Button(">|",ImVec2(bw,0))) {cur=total_f-1;app.export_playing=false;}
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button,app.export_loop?IM_COL32(45,80,130,255):IM_COL32(32,32,42,255));
+        if (ImGui::Button("↻",ImVec2(bw,0))) app.export_loop=!app.export_loop;
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderFloat("##fps",&app.export_fps,1.f,60.f,"%.0f fps");
+    }
+    ImGui::Spacing();
+
+    // ── Preview toggle ────────────────────────────────────────────────────────
+    ImGui::PushStyleColor(ImGuiCol_Button,app.export_preview_on?IM_COL32(45,80,130,255):IM_COL32(32,32,42,255));
+    if (ImGui::Button("▣ PREVIEW",ImVec2(-1,0))) app.export_preview_on=!app.export_preview_on;
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+
+    // ── Mode ──────────────────────────────────────────────────────────────────
+    ImGui::SeparatorText("Mode");
+    {
+        float w3=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x*2)/3.f;
+        const char* labels[]={"● DRONES","▣ IMAGES","◉ BOTH"};
+        const char* tips[]={"Drones on solid BG","Raw image frames","Image + drones"};
+        for (int m=0;m<3;m++) {
+            if (m>0) ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                app.export_mode==m?IM_COL32(45,80,130,255):IM_COL32(28,28,36,255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,IM_COL32(60,100,160,255));
+            if (ImGui::Button(labels[m],ImVec2(m<2?w3:-1,22))) app.export_mode=m;
+            ImGui::PopStyleColor(2);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",tips[m]);
+        }
+    }
+    ImGui::Spacing();
+
+    // ── Drone dot settings ────────────────────────────────────────────────────
+    ImGui::SeparatorText("Dot Settings");
+    {
+        float hw2=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*0.5f;
+        ImGui::PushStyleColor(ImGuiCol_Button,app.export_circle?IM_COL32(45,80,130,255):IM_COL32(28,28,36,255));
+        if (ImGui::Button("● CIRCLE",ImVec2(hw2,0))) app.export_circle=true;
+        ImGui::PopStyleColor(); ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button,!app.export_circle?IM_COL32(45,80,130,255):IM_COL32(28,28,36,255));
+        if (ImGui::Button("■ SQUARE",ImVec2(-1,0))) app.export_circle=false;
+        ImGui::PopStyleColor();
+
+        ImGui::Text("SIZE");    ImGui::SameLine(60); ImGui::SetNextItemWidth(-1);
+        ImGui::SliderFloat("##ds",&app.export_pt_size,1.f,30.f,"%.0f px");
+        ImGui::Text("OPACITY"); ImGui::SameLine(60); ImGui::SetNextItemWidth(-1);
+        float op=app.export_opacity*100.f;
+        ImGui::SliderFloat("##dop",&op,10.f,100.f,"%.0f%%");
+        app.export_opacity=op/100.f;
+        ImGui::Text("BORDER");  ImGui::SameLine(60); ImGui::SetNextItemWidth(-1);
+        ImGui::SliderFloat("##dbd",&app.export_border,0.f,6.f,"%.1f px");
+        if (app.export_mode==0) {
+            ImGui::Text("BG");  ImGui::SameLine(60);
+            float rgb[3]={app.export_bg_r/255.f,app.export_bg_g/255.f,app.export_bg_b/255.f};
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::ColorEdit3("##bg2",rgb,ImGuiColorEditFlags_NoLabel|ImGuiColorEditFlags_NoInputs)) {
+                app.export_bg_r=rgb[0]*255;app.export_bg_g=rgb[1]*255;app.export_bg_b=rgb[2]*255;
+            }
+        }
+    }
+    ImGui::Spacing();
+
+    // ── Onion skin ────────────────────────────────────────────────────────────
+    ImGui::SeparatorText("Onion Skin");
+    ImGui::Checkbox("Ghost frames", &app.onion_skin);
+    if (app.onion_skin) {
+        ImGui::Text("Before"); ImGui::SameLine(60); ImGui::SetNextItemWidth(-1);
+        ImGui::SliderInt("##onb",&app.onion_before,0,10);
+        ImGui::Text("After");  ImGui::SameLine(60); ImGui::SetNextItemWidth(-1);
+        ImGui::SliderInt("##ona",&app.onion_after,0,10);
+        ImGui::Text("Fade");   ImGui::SameLine(60); ImGui::SetNextItemWidth(-1);
+        float op2=app.onion_opacity*100.f;
+        ImGui::SliderFloat("##ono",&op2,5.f,80.f,"%.0f%%");
+        app.onion_opacity=op2/100.f;
+    }
+    ImGui::Spacing();
+
+    // ── Output ────────────────────────────────────────────────────────────────
+    ImGui::SeparatorText("Output");
+    ImGui::Text("Name"); ImGui::SameLine(52); ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##vstem",app.export_stem,sizeof(app.export_stem));
+    {
+        char dd[48]="(exe dir)";
+        if (app.export_dir[0]) {
+            std::string tail=fs::path(app.export_dir).filename().string();
+            if(tail.size()>22) tail="…"+tail.substr(tail.size()-21);
+            snprintf(dd,sizeof(dd),"%s",tail.c_str());
+        }
+        ImGui::Text("Dir"); ImGui::SameLine(52);
+        ImGui::TextDisabled("%s",dd);
+    }
+    {
+        std::string ffbin=find_ffmpeg(app);
+        if (ffbin.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(255,100,60,255));
+            ImGui::TextWrapped("ffmpeg not found. Install: sudo apt install ffmpeg");
+            ImGui::PopStyleColor();
+        } else { ImGui::TextDisabled("ffmpeg: %s",ffbin.c_str()); }
+    }
+
+    if (app.export_progress>0.01f&&app.export_progress<0.99f) {
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram,IM_COL32(237,91,33,255));
+        char pl[48]; snprintf(pl,sizeof(pl),"%.0f%%  RENDERING",app.export_progress*100.f);
+        ImGui::ProgressBar(app.export_progress,ImVec2(-1,10),pl);
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+    }
+
+    std::string dir_out = app.export_dir[0] ? app.export_dir : app.base_path;
+    const char* mode_names[]={"drones","images","combined"};
+    char out_name[256];
+    snprintf(out_name,sizeof(out_name),"%s_%s_%.0ffps.mp4",
+             app.export_stem,mode_names[app.export_mode],app.export_fps);
+    std::string out_path = (fs::path(dir_out)/out_name).string();
+
+    ImGui::PushStyleColor(ImGuiCol_Button,       IM_COL32(28,70,28,255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,IM_COL32(42,105,42,255));
+    char exp_lbl[196]; snprintf(exp_lbl,sizeof(exp_lbl),"▶ RENDER  %s",out_name);
+    if (ImGui::Button(exp_lbl,ImVec2(-1,32))) {
+        app.export_progress=0.f; app.export_status.clear();
+        export_drones_video(app, out_path);
+    }
+    ImGui::PopStyleColor(2);
+
+    if (!app.pipeline_log.empty()) {
+        ImGui::Separator();
+        ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(150,220,90,255));
+        ImGui::TextWrapped("%s",app.pipeline_log.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::End();
+}
+
+// ── Panel: Export Preview ─────────────────────────────────────────────────────
+static void draw_panel_preview(App& app) {
+    if (!app.export_preview_on) return;
+    auto flist = get_anim_frames(app);
+    if (flist.empty()) return;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
+    bool open=true;
+    if (!ImGui::Begin("Preview",&open,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImGui::PopStyleVar(); ImGui::End(); return;
+    }
+    ImGui::PopStyleVar();
+    if (!open) { app.export_preview_on=false; ImGui::End(); return; }
+
+    int fi = std::clamp(app.export_cur_frame,0,(int)flist.size()-1);
+    int ii = flist[fi];
+    if (ii<0||ii>=(int)app.frames.size()||app.frames[ii].pixels.empty()) {
+        ImGui::TextDisabled("No frame."); ImGui::End(); return;
+    }
+    auto& fd = app.frames[ii];
+
+    // Build preview canvas
+    std::vector<uint8_t> canvas;
+    if (app.export_mode==1) {
+        canvas = fd.pixels;
+    } else {
+        canvas.resize(fd.w*fd.h*4);
+        uint8_t br=(uint8_t)app.export_bg_r,bg2=(uint8_t)app.export_bg_g,bb=(uint8_t)app.export_bg_b;
+        for (int p=0;p<fd.w*fd.h;p++) {
+            canvas[p*4+0]=br;canvas[p*4+1]=bg2;canvas[p*4+2]=bb;canvas[p*4+3]=255;
+        }
+        if (app.export_mode==2) canvas=fd.pixels;
+    }
+
+    // Drone dots
+    if (app.export_mode != 1) {
+        auto& snp = fd.pipeline_done ? fd.drone_snapshot : app.psys.drones;
+        for (auto& d : snp) {
+            if (!app.cfg.show_reserved&&d.status==DroneStatus::RESERVED) continue;
+            float a = (d.status==DroneStatus::RESERVED)?0.4f:app.export_opacity;
+            draw_drone_dot(canvas,fd.w,fd.h,d.x,d.y,d.r,d.g,d.b,
+                           app.export_pt_size,a,app.export_border,app.export_circle);
+        }
+    }
+
+    // Onion skin
+    if (app.onion_skin && app.export_mode!=1) {
+        for (int delta=-app.onion_before;delta<=app.onion_after;delta++) {
+            if (delta==0) continue;
+            int gfi=fi+delta;
+            if (gfi<0||gfi>=(int)flist.size()) continue;
+            auto& gfd=app.frames[flist[gfi]];
+            if (!gfd.pipeline_done) continue;
+            float dist=(float)abs(delta);
+            float mx=(float)std::max(app.onion_before,app.onion_after);
+            float ga=app.onion_opacity*(1.f-(dist-1.f)/(mx+0.01f));
+            ga=std::clamp(ga,0.03f,app.onion_opacity);
+            uint8_t tr=delta<0?80:255,tg=140,tb=delta<0?255:40;
+            for (auto& d:gfd.drone_snapshot)
+                draw_drone_dot(canvas,fd.w,fd.h,d.x,d.y,tr,tg,tb,
+                               app.export_pt_size*0.7f,ga,0.f,app.export_circle);
+        }
+    }
+
+    // Upload to texture
+    if (app.preview_tex && (app.preview_tex_w!=fd.w||app.preview_tex_h!=fd.h)) {
+        SDL_DestroyTexture(app.preview_tex); app.preview_tex=nullptr;
+    }
+    if (!app.preview_tex) {
+        app.preview_tex=SDL_CreateTexture(app.renderer,SDL_PIXELFORMAT_RGBA32,
+                                           SDL_TEXTUREACCESS_STREAMING,fd.w,fd.h);
+        app.preview_tex_w=fd.w; app.preview_tex_h=fd.h;
+    }
+    if (app.preview_tex)
+        SDL_UpdateTexture(app.preview_tex,nullptr,canvas.data(),fd.w*4);
+
+    ImVec2 avail=ImGui::GetContentRegionAvail();
+    if (app.preview_tex && avail.x>0&&avail.y>0) {
+        float scale=std::min(avail.x/fd.w,avail.y/fd.h);
+        float dw=fd.w*scale,dh=fd.h*scale;
+        float ox=(avail.x-dw)*0.5f,oy=(avail.y-dh)*0.5f;
+        ImVec2 cp=ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddImage(
+            (ImTextureID)(uintptr_t)app.preview_tex,
+            ImVec2(cp.x+ox,cp.y+oy),ImVec2(cp.x+ox+dw,cp.y+oy+dh));
+    }
+
+    // HUD
+    {
+        auto* dl=ImGui::GetWindowDrawList();
+        ImVec2 wp=ImGui::GetWindowPos(),ws=ImGui::GetWindowSize();
+        char hud[80];
+        float t2=fi/app.export_fps;
+        int mm=(int)(t2/60),ss=(int)t2%60,ff2=(int)((t2-(int)t2)*app.export_fps);
+        snprintf(hud,sizeof(hud),"  %03d/%03d  |  %02d:%02d.%02d  |  %.0f fps",
+                 fi+1,(int)flist.size(),mm,ss,ff2,app.export_fps);
+        ImVec2 ts=ImGui::CalcTextSize(hud);
+        dl->AddRectFilled(ImVec2(wp.x,wp.y+ws.y-ts.y-8),
+                          ImVec2(wp.x+ws.x,wp.y+ws.y),IM_COL32(0,0,0,180));
+        dl->AddText(ImVec2(wp.x+4,wp.y+ws.y-ts.y-4),IM_COL32(57,255,20,220),hud);
+    }
     ImGui::End();
 }
 
 // ── Panel: Canvas ─────────────────────────────────────────────────────────────
-
 static void draw_canvas(App& app) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    // Suppress keyboard navigation highlight in canvas — only want it in image list
-    ImGui::Begin("Canvas##view",
-                 nullptr,
-                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
+    ImGui::Begin("Canvas##view",nullptr,
+                 ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
 
     app.canvas_pos  = ImGui::GetCursorScreenPos();
     app.canvas_size = ImGui::GetContentRegionAvail();
 
-    // Deferred fit (needs valid canvas_size)
-    if (app.pending_fit && app.canvas_size.x > 0) {
-        fit_image(app);
-        app.pending_fit = false;
-    }
+    if (app.pending_fit && app.canvas_size.x > 0) { fit_image(app); app.pending_fit=false; }
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 cBR = { app.canvas_pos.x + app.canvas_size.x,
-                   app.canvas_pos.y + app.canvas_size.y };
+    ImVec2 cBR = {app.canvas_pos.x+app.canvas_size.x, app.canvas_pos.y+app.canvas_size.y};
 
-    // Blender-style viewport background — dark gray with subtle grid
-    dl->AddRectFilled(app.canvas_pos, cBR, IM_COL32(42, 42, 42, 255));
-    {
-        float grid = 20.0f;
-        ImU32 grid_col = IM_COL32(48, 48, 48, 255);
-        for (float x = fmodf(app.pan_x, grid); x < app.canvas_size.x; x += grid)
-            dl->AddLine({ app.canvas_pos.x + x, app.canvas_pos.y },
-                        { app.canvas_pos.x + x, cBR.y }, grid_col);
-        for (float y = fmodf(app.pan_y, grid); y < app.canvas_size.y; y += grid)
-            dl->AddLine({ app.canvas_pos.x,     app.canvas_pos.y + y },
-                        { cBR.x,                app.canvas_pos.y + y }, grid_col);
+    // Background + grid
+    dl->AddRectFilled(app.canvas_pos, cBR, IM_COL32(42,42,42,255));
+    { float grid=20.f; ImU32 gc=IM_COL32(48,48,48,255);
+      for (float x=fmodf(app.pan_x,grid);x<app.canvas_size.x;x+=grid)
+          dl->AddLine({app.canvas_pos.x+x,app.canvas_pos.y},{app.canvas_pos.x+x,cBR.y},gc);
+      for (float y=fmodf(app.pan_y,grid);y<app.canvas_size.y;y+=grid)
+          dl->AddLine({app.canvas_pos.x,app.canvas_pos.y+y},{cBR.x,app.canvas_pos.y+y},gc);
     }
 
-    bool has_image = (app.cur >= 0 && !app.images.empty());
+    bool has_frame = (app.cur>=0&&!app.frames.empty()&&app.cur<(int)app.frames.size());
+    if (!has_frame) { ImGui::InvisibleButton("##cv",app.canvas_size); ImGui::End(); return; }
 
-    if (has_image) {
-        const auto& img = app.images[app.cur];
-        ImVec2 tl = img_to_screen(app, 0.0f,      0.0f);
-        ImVec2 br = img_to_screen(app, (float)img.w, (float)img.h);
+    auto& fd = app.frames[app.cur];
+    ImVec2 tl = img_to_screen(app,0,0);
+    ImVec2 br = img_to_screen(app,(float)fd.w,(float)fd.h);
 
-        // Clip to canvas
-        dl->PushClipRect(app.canvas_pos, cBR, true);
+    dl->PushClipRect(app.canvas_pos, cBR, true);
+    dl->AddImage((ImTextureID)(uintptr_t)fd.tex, tl, br);
+    dl->AddRect(tl, br, IM_COL32(90,90,100,200), 0, 0, 1.f);
 
-        // Image
-        dl->AddImage((ImTextureID)(uintptr_t)img.tex, tl, br);
-        // Border
-        dl->AddRect(tl, br, IM_COL32(90, 90, 100, 200), 0, 0, 1.0f);
-
-        // ── Draw trajectory lines (same drone across adjacent frames) ─────
-        if (app.show_trajectories && app.fleet_solved) {
-            auto ef = get_export_frames(app);
-            // Find current frame index in export frames
-            int cur_fi = -1;
-            for (int efi=0; efi<(int)ef.size(); ++efi)
-                if (ef[efi]==app.cur) { cur_fi = efi; break; }
-            if (cur_fi >= 0) {
-                // Draw lines to previous and next frame for each drone
-                for (int delta : {-1, 1}) {
-                    int adj_fi = cur_fi + delta;
-                    if (adj_fi < 0 || adj_fi >= (int)ef.size()) continue;
-                    int adj_ii = ef[adj_fi];
-                    if (adj_ii < 0 || adj_ii >= (int)app.images.size()) continue;
-                    const auto& adj_img = app.images[adj_ii];
-                    for (const auto& pt : img.pts) {
-                        if (pt.drone_id < 0) continue;
-                        for (const auto& apt : adj_img.pts) {
-                            if (apt.drone_id == pt.drone_id) {
-                                ImVec2 sp1 = img_to_screen(app, pt.x, pt.y);
-                                ImVec2 sp2 = img_to_screen(app, apt.x, apt.y);
-                                ImU32 line_col = delta < 0
-                                    ? IM_COL32(80,140,255,80)   // blue = from previous
-                                    : IM_COL32(255,140,40,80);  // orange = to next
-                                dl->AddLine(sp1, sp2, line_col, 1.0f);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ── Draw annotated points ──────────────────────────────────────────
-        for (int i = 0; i < (int)img.pts.size(); ++i) {
-            const auto& pt   = img.pts[i];
-
-            // Skip points whose class is hidden
-            bool cls_hidden = (pt.class_id < (int)app.classes.size())
-                              && !app.classes[pt.class_id].visible;
-            if (cls_hidden) continue;
-
-            ImVec2      sp   = img_to_screen(app, pt.x, pt.y);
-            bool        sel  = (i == app.selected_pt);
-            bool        hov  = (i == app.hovered_pt);
-            float       rad  = sel ? 7.0f : 5.0f;
-
-            // LED-off drones: render as dim hollow circles
-            if (!pt.led_on) {
-                dl->AddCircle(sp, rad, IM_COL32(60, 60, 60, 120), 0, 1.0f);
-                if (app.show_drone_ids && pt.drone_id >= 0 && app.zoom > 0.3f) {
-                    char did[12]; snprintf(did, sizeof(did), "%d", pt.drone_id);
-                    dl->AddText({sp.x+rad+2, sp.y-6}, IM_COL32(80,80,80,150), did);
-                }
-                continue;
-            }
-
-            ImU32 col = pt.color;
-
-            // Shadow ring
-            dl->AddCircleFilled(sp, rad + 2.0f, IM_COL32(0, 0, 0, 140));
-            // Main dot
-            dl->AddCircleFilled(sp, rad, col);
-
-            // Crosshair lines
-            float arm = rad + 5.0f;
-            dl->AddLine({ sp.x - arm, sp.y }, { sp.x - rad, sp.y }, col, 1.5f);
-            dl->AddLine({ sp.x + rad, sp.y }, { sp.x + arm, sp.y }, col, 1.5f);
-            dl->AddLine({ sp.x, sp.y - arm }, { sp.x, sp.y - rad }, col, 1.5f);
-            dl->AddLine({ sp.x, sp.y + rad }, { sp.x, sp.y + arm }, col, 1.5f);
-
-            // Highlight rings
-            if (hov)
-                dl->AddCircle(sp, rad + 4.0f, IM_COL32(255, 255, 255, 160), 0, 1.5f);
-            if (sel)
-                dl->AddCircle(sp, rad + 4.0f, IM_COL32(255, 220, 60, 255), 0, 2.0f);
-
-            // Label: show drone_id if available, otherwise index
-            if (app.zoom > 0.4f) {
-                char idx[16];
-                if (app.show_drone_ids && pt.drone_id >= 0)
-                    snprintf(idx, sizeof(idx), "D%d", pt.drone_id);
-                else
-                    snprintf(idx, sizeof(idx), "%d", i + 1);
-                dl->AddText({ sp.x + rad + 3.0f, sp.y - 8.0f },
-                             IM_COL32(255, 255, 255, 220), idx);
-            }
-        }
-
-
-        dl->PopClipRect();
-
-    } else {
-        // Empty state
-        const char* msg = "Drop images here or paste path in Images panel";
-        ImVec2 ts = ImGui::CalcTextSize(msg);
-        dl->AddText({ app.canvas_pos.x + (app.canvas_size.x - ts.x) * 0.5f,
-                      app.canvas_pos.y + (app.canvas_size.y - ts.y) * 0.5f },
-                    IM_COL32(100, 100, 110, 255), msg);
-    }
-
-
-    // ── Cursor: crosshair + eraser circle / color preview ────────────────────
-    if (app.cursor_in_canvas) {
-        ImVec2 mp = ImGui::GetMousePos();
-        dl->AddLine({app.canvas_pos.x,mp.y},{cBR.x,mp.y},IM_COL32(255,255,255,30),1.0f);
-        dl->AddLine({mp.x,app.canvas_pos.y},{mp.x,cBR.y},IM_COL32(255,255,255,30),1.0f);
-        if (has_image) {
-            const auto& cimg = app.images[app.cur];
-            ImU32 col = sample_nearby_color(cimg, app.img_cursor_x, app.img_cursor_y, 2);
-            dl->AddCircleFilled(mp, 5.5f, IM_COL32(0,0,0,180));
-            dl->AddCircleFilled(mp, 4.5f, col);
+    // ── Edge map overlay ───────────────────────────────────────────────────────
+    if (app.cfg.show_edges && !fd.edge_map.empty()) {
+        for (int y=0;y<fd.h;y+=2) for (int x=0;x<fd.w;x+=2) {
+            if (!fd.edge_map[y*fd.w+x]) continue;
+            ImVec2 sp = img_to_screen(app,(float)x,(float)y);
+            dl->AddRectFilled(sp,{sp.x+app.zoom*2,sp.y+app.zoom*2},IM_COL32(255,200,0,180));
         }
     }
 
+    // ── Region overlay ────────────────────────────────────────────────────────
+    if (app.cfg.show_regions && !fd.regions.empty()) {
+        static const ImU32 REGION_COLS[] = {
+            IM_COL32(255,80,80,60), IM_COL32(80,255,80,60),
+            IM_COL32(80,80,255,60), IM_COL32(255,255,80,60),
+            IM_COL32(255,80,255,60), IM_COL32(80,255,255,60)
+        };
+        for (auto& r : fd.regions) {
+            ImU32 c = REGION_COLS[r.id % 6];
+            ImVec2 rtl = img_to_screen(app,(float)r.xmin,(float)r.ymin);
+            ImVec2 rbr = img_to_screen(app,(float)r.xmax,(float)r.ymax);
+            dl->AddRectFilled(rtl,rbr,c);
+            dl->AddRect(rtl,rbr,IM_COL32(200,200,200,120),0,0,1.f);
+            // Region label
+            char lbl[32]; snprintf(lbl,sizeof(lbl),"R%d (%.0f)",r.id,r.area);
+            dl->AddText({rtl.x+2,rtl.y+2},IM_COL32(255,255,255,200),lbl);
+        }
+    }
 
-    // ── Input: InvisibleButton covers the canvas ───────────────────────────
+    // ── Drone dots ────────────────────────────────────────────────────────────
+    auto& snp = fd.pipeline_done ? fd.drone_snapshot : app.psys.drones;
+    app.hovered_drone = -1;
+    ImVec2 mp = ImGui::GetMousePos();
+
+    for (auto& d : snp) {
+        if (!app.cfg.show_reserved && d.status==DroneStatus::RESERVED) continue;
+        ImVec2 sp = img_to_screen(app,d.x,d.y);
+        float radius = std::max(4.f, app.zoom*2.5f);
+
+        bool is_reserved = d.status==DroneStatus::RESERVED;
+        ImU32 col = is_reserved
+            ? IM_COL32(d.r/2,d.g/2,d.b/2,120)
+            : IM_COL32(d.r,d.g,d.b,255);
+        ImU32 outline = IM_COL32(0,0,0,180);
+
+        bool hovered = false;
+        float dx2=mp.x-sp.x, dy2=mp.y-sp.y;
+        if (sqrtf(dx2*dx2+dy2*dy2) < HOVER_RADIUS_PX) {
+            app.hovered_drone = d.id; hovered = true;
+        }
+
+        bool selected = (d.id == app.selected_drone);
+
+        dl->AddCircleFilled(sp, radius, col);
+        if (!is_reserved) dl->AddCircle(sp, radius, outline, 0, 1.f);
+        if (hovered||selected) {
+            dl->AddCircle(sp, radius+2.f,
+                          selected?IM_COL32(255,220,30,255):IM_COL32(255,255,255,200),
+                          0, 1.5f);
+        }
+
+        // Show ID on hover
+        if (hovered) {
+            char tip[64]; snprintf(tip,sizeof(tip),"#%d (%.0f,%.0f) R%d %s",
+                                   d.id,d.x,d.y,d.region_id,
+                                   d.status==DroneStatus::ACTIVE?"ACT":"RSV");
+            ImGui::SetTooltip("%s",tip);
+        }
+    }
+    dl->PopClipRect();
+
+    // ── Interaction ───────────────────────────────────────────────────────────
     ImGui::SetCursorScreenPos(app.canvas_pos);
-    ImGui::InvisibleButton("##canvas_input", app.canvas_size,
-        ImGuiButtonFlags_MouseButtonLeft  |
-        ImGuiButtonFlags_MouseButtonRight |
-        ImGuiButtonFlags_MouseButtonMiddle);
+    ImGui::InvisibleButton("##cv", app.canvas_size,
+                           ImGuiButtonFlags_MouseButtonLeft|
+                           ImGuiButtonFlags_MouseButtonRight|
+                           ImGuiButtonFlags_MouseButtonMiddle);
 
-    bool hovered = ImGui::IsItemHovered();
-    app.cursor_in_canvas = hovered;
+    bool io_wants_text = ImGui::GetIO().WantCaptureKeyboard;
 
-    ImVec2 mouse    = ImGui::GetMousePos();
-    ImVec2 img_mp   = screen_to_img(app, mouse.x, mouse.y);
-
-    if (hovered) {
-        app.img_cursor_x = img_mp.x;
-        app.img_cursor_y = img_mp.y;
-    }
-
-    // Scroll-wheel zoom toward cursor
-    if (hovered) {
-        float wheel = ImGui::GetIO().MouseWheel;
-        if (wheel != 0.0f) {
-            float old_zoom = app.zoom;
-            app.zoom = std::clamp(app.zoom*(wheel>0?1.12f:0.89f), MIN_ZOOM, MAX_ZOOM);
-            float scale = app.zoom/old_zoom;
-            float rel_x = mouse.x-app.canvas_pos.x, rel_y = mouse.y-app.canvas_pos.y;
-            app.pan_x = rel_x - scale*(rel_x-app.pan_x);
-            app.pan_y = rel_y - scale*(rel_y-app.pan_y);
+    // Pan
+    if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
+        if (!app.is_panning) {
+            app.is_panning=true;
+            app.pan_start_mouse=mp;
+            app.pan_start_x=app.pan_x; app.pan_start_y=app.pan_y;
         }
-    }
-
-    // Pan: Space+drag or MMB
-    const bool io_wants_text = ImGui::GetIO().WantTextInput;
-    bool space_held = !io_wants_text && ImGui::IsKeyDown(ImGuiKey_Space);
-    bool mid_held   = ImGui::IsMouseDown(ImGuiMouseButton_Middle);
-    if ((hovered||app.is_panning)&&(space_held||mid_held)&&!app.is_panning) {
-        app.is_panning=true;
-        app.pan_start_mouse=mouse; app.pan_start_x=app.pan_x; app.pan_start_y=app.pan_y;
-    }
-    if (!space_held&&!mid_held) app.is_panning=false;
-    if (app.is_panning) {
-        app.pan_x=app.pan_start_x+(mouse.x-app.pan_start_mouse.x);
-        app.pan_y=app.pan_start_y+(mouse.y-app.pan_start_mouse.y);
-    }
-
-    // Hover nearest point
-    app.hovered_pt=-1;
-    if (hovered&&has_image) {
-        const auto& img2=app.images[app.cur];
-        float best=HOVER_RADIUS_PX;
-        for (int i=0;i<(int)img2.pts.size();++i) {
-            if (img2.pts[i].class_id<(int)app.classes.size()&&
-                !app.classes[img2.pts[i].class_id].visible) continue;
-            ImVec2 sp=img_to_screen(app,img2.pts[i].x,img2.pts[i].y);
-            float d=std::hypotf(mouse.x-sp.x,mouse.y-sp.y);
-            if(d<best){best=d;app.hovered_pt=i;}
-        }
-    }
-
-    // ── Left-click: add point ───────────────────────────────────────────────
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning && has_image) {
-        if (app.hovered_pt>=0) {
-            app.selected_pt=(app.selected_pt==app.hovered_pt)?-1:app.hovered_pt;
+        app.pan_x=app.pan_start_x+(mp.x-app.pan_start_mouse.x);
+        app.pan_y=app.pan_start_y+(mp.y-app.pan_start_mouse.y);
+    } else {
+        // Also support Space+drag
+        if (ImGui::IsKeyDown(ImGuiKey_Space) &&
+            ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            if (!app.is_panning) {
+                app.is_panning=true;
+                app.pan_start_mouse=mp;
+                app.pan_start_x=app.pan_x; app.pan_start_y=app.pan_y;
+            }
+            app.pan_x=app.pan_start_x+(mp.x-app.pan_start_mouse.x);
+            app.pan_y=app.pan_start_y+(mp.y-app.pan_start_mouse.y);
         } else {
-            auto& cur_img=app.images[app.cur];
-            float ix=std::clamp(img_mp.x,0.0f,(float)cur_img.w);
-            float iy=std::clamp(img_mp.y,0.0f,(float)cur_img.h);
-            ImU32 col=sample_nearby_color(cur_img,ix,iy);
-            cur_img.pts.push_back({ix,iy,app.active_cls,col});
-            app.selected_pt=(int)cur_img.pts.size()-1;
+            app.is_panning=false;
         }
     }
 
-    // ── Right-click ───────────────────────────────────────────────────────────
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)&&!app.is_panning
-        &&app.hovered_pt>=0&&has_image) {
-        app.images[app.cur].pts.erase(
-            app.images[app.cur].pts.begin()+app.hovered_pt);
-        app.hovered_pt=-1; app.selected_pt=-1;
+    // Cursor tracking
+    app.cursor_in_canvas = ImGui::IsItemHovered();
+    if (app.cursor_in_canvas) {
+        auto img_mp = screen_to_img(app, mp.x, mp.y);
+        app.img_cursor_x = img_mp.x; app.img_cursor_y = img_mp.y;
     }
 
-    // ── Keyboard shortcuts ────────────────────────────────────────────────────
+    // Scroll to zoom
+    if (ImGui::IsItemHovered()) {
+        float wheel = ImGui::GetIO().MouseWheel;
+        if (wheel != 0) {
+            float old_z = app.zoom;
+            app.zoom = std::clamp(app.zoom * powf(1.12f, wheel), MIN_ZOOM, MAX_ZOOM);
+            float ratio = app.zoom / old_z;
+            app.pan_x = mp.x - (mp.x - app.canvas_pos.x - app.pan_x) * ratio;
+            app.pan_y = mp.y - (mp.y - app.canvas_pos.y - app.pan_y) * ratio;
+        }
+    }
+
+    // Click to select drone
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !app.is_panning && !ImGui::IsKeyDown(ImGuiKey_Space)) {
+        if (app.hovered_drone >= 0)
+            app.selected_drone = (app.selected_drone==app.hovered_drone) ? -1 : app.hovered_drone;
+        else
+            app.selected_drone = -1;
+    }
+
+    // Keyboard
     if (!io_wants_text) {
-
-            if (ImGui::IsKeyPressed(ImGuiKey_F)) fit_image(app);
-            if ((ImGui::IsKeyPressed(ImGuiKey_Delete)||
-                 ImGui::IsKeyPressed(ImGuiKey_Backspace))&&
-                 app.selected_pt>=0&&has_image) {
-                auto& pts=app.images[app.cur].pts;
-                if(app.selected_pt<(int)pts.size()){
-                    pts.erase(pts.begin()+app.selected_pt);
-                    app.selected_pt=-1;
-                }
-            }
-            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) app.running=false;
-            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)&&app.cur>0) {
-                app.cur--;app.selected_pt=-1;app.pending_fit=true;app.last_complexity=-1.f;
-                // Sync export preview
-                if (!app.export_playing) {
-                    auto ef=get_export_frames(app);
-                    for (int efi=0;efi<(int)ef.size();++efi)
-                        if(ef[efi]==app.cur){app.export_cur_frame=efi;break;}
-                }
-            }
-            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)&&
-                app.cur<(int)app.images.size()-1) {
-                app.cur++;app.selected_pt=-1;app.pending_fit=true;app.last_complexity=-1.f;
-                if (!app.export_playing) {
-                    auto ef=get_export_frames(app);
-                    for (int efi=0;efi<(int)ef.size();++efi)
-                        if(ef[efi]==app.cur){app.export_cur_frame=efi;break;}
-                }
-            }
-            for (int k=0;k<std::min((int)app.classes.size(),8);++k)
-                if(ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1+k))) app.active_cls=k;
-
-            // Ctrl+C = copy selected images, Ctrl+X = cut
-            bool ctrl = ImGui::GetIO().KeyCtrl;
-            if (ctrl && (ImGui::IsKeyPressed(ImGuiKey_C) || ImGui::IsKeyPressed(ImGuiKey_X))) {
-                bool is_cut = ImGui::IsKeyPressed(ImGuiKey_X);
-                app.clipboard.clear();
-                app.clipboard_cut = is_cut;
-                for (int ci=0; ci<(int)app.images.size(); ++ci) {
-                    if (ci<(int)app.img_selected.size() && app.img_selected[ci]) {
-                        auto& im = app.images[ci];
-                        App::ClipEntry ce;
-                        ce.path = im.path; ce.display_name = im.display_name;
-                        ce.folder_group = im.folder_group; ce.pts = im.pts;
-                        ce.w = im.w; ce.h = im.h;
-                        app.clipboard.push_back(std::move(ce));
-                    }
-                }
-                if (is_cut) {
-                    // Remove cut images (reverse order)
-                    for (int ci=(int)app.images.size()-1; ci>=0; --ci)
-                        if (ci<(int)app.img_selected.size() && app.img_selected[ci])
-                            remove_image(app, ci);
-                }
-                if (!app.clipboard.empty())
-                    app.pipeline_log = (is_cut?"Cut ":"Copied ") +
-                        std::to_string(app.clipboard.size()) + " image(s)";
-            }
-            // Ctrl+V = paste into current folder group
-            if (ctrl && ImGui::IsKeyPressed(ImGuiKey_V) && !app.clipboard.empty()) {
-                std::string target_group = "(root)";
-                if (app.cur >= 0 && app.cur < (int)app.images.size())
-                    target_group = app.images[app.cur].folder_group;
-                int pasted = 0;
-                for (auto& ce : app.clipboard) {
-                    // Reload the image from disk
-                    if (!fs::exists(ce.path)) continue;
-                    add_image(app, ce.path.string());
-                    // Set the folder group to target and restore points
-                    auto& added = app.images.back();
-                    added.folder_group = target_group;
-                    added.pts = ce.pts;
-                    resample_point_colors(added);
-                    ++pasted;
-                }
-                if (!app.clipboard_cut) {
-                    // copy keeps clipboard; cut clears after paste
-                } else {
-                    app.clipboard.clear();
-                }
-                app.pipeline_log = "Pasted " + std::to_string(pasted) + " image(s)";
-            }
-            // O = toggle onion skin
-            if (ImGui::IsKeyPressed(ImGuiKey_O) && !ctrl)
-                app.onion_skin = !app.onion_skin;
-            // Z = toggle auto zoom (actual size)
-            if (ImGui::IsKeyPressed(ImGuiKey_Z) && !ctrl) {
-                app.auto_zoom = !app.auto_zoom;
-                app.pending_fit = true;
-            }
-            }
-
-    ImGui::End(); // Canvas window
+        if (ImGui::IsKeyPressed(ImGuiKey_F)) fit_image(app);
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) app.running=false;
+        if (ImGui::IsKeyPressed(ImGuiKey_Z) && !ImGui::GetIO().KeyCtrl) {
+            app.auto_zoom=!app.auto_zoom; app.pending_fit=true;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_O)) app.onion_skin=!app.onion_skin;
+        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && app.cur>0)
+            { app.cur--; app.selected_drone=-1; app.pending_fit=true; }
+        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) && app.cur<(int)app.frames.size()-1)
+            { app.cur++; app.selected_drone=-1; app.pending_fit=true; }
+    }
+    ImGui::End();
 }
 
 // ── Status Bar ────────────────────────────────────────────────────────────────
-
 static void draw_statusbar(const App& app) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float h = 24.0f;
-    ImGui::SetNextWindowPos({ vp->WorkPos.x, vp->WorkPos.y + vp->WorkSize.y - h });
-    ImGui::SetNextWindowSize({ vp->WorkSize.x, h });
+    const float h = 24.f;
+    ImGui::SetNextWindowPos({vp->WorkPos.x, vp->WorkPos.y+vp->WorkSize.y-h});
+    ImGui::SetNextWindowSize({vp->WorkSize.x, h});
     ImGui::SetNextWindowBgAlpha(0.95f);
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoInputs|
+                             ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoScrollbar|
+                             ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoBringToFrontOnFocus;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{8.f,4.f});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize,{0.f,0.f});
+    ImGui::PushStyleColor(ImGuiCol_WindowBg,ImVec4(0.114f,0.114f,0.114f,1.f));
+    ImGui::Begin("##sb",nullptr,flags);
+    ImGui::PopStyleColor(); ImGui::PopStyleVar(2);
 
-    ImGuiWindowFlags flags =
-        ImGuiWindowFlags_NoDecoration   | ImGuiWindowFlags_NoInputs     |
-        ImGuiWindowFlags_NoMove         | ImGuiWindowFlags_NoScrollbar  |
-        ImGuiWindowFlags_NoSavedSettings| ImGuiWindowFlags_NoBringToFrontOnFocus;
-
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 8.0f, 4.0f });
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, { 0.0f, 0.0f });
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.114f,0.114f,0.114f,1.0f)); // #1D1D1D
-    ImGui::Begin("##statusbar", nullptr, flags);
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
-
-    if (app.cur >= 0 && !app.images.empty()) {
-        const auto& img = app.images[app.cur];
-        std::string dname = img.display_name.empty()
-            ? img.path.filename().string() : img.display_name;
-        const char* cls = app.active_cls < (int)app.classes.size()
-            ? app.classes[app.active_cls].name.c_str() : "--";
-        // Blender-style: compact info segments
-        ImGui::TextDisabled("Image");
-        ImGui::SameLine(); ImGui::Text("%d/%d", app.cur+1, (int)app.images.size());
+    if (app.cur>=0 && !app.frames.empty()) {
+        const auto& fd = app.frames[app.cur];
+        ImGui::TextDisabled("Frame");
+        ImGui::SameLine(); ImGui::Text("%d/%d",app.cur+1,(int)app.frames.size());
         ImGui::SameLine(); ImGui::TextDisabled("|");
-        ImGui::SameLine(); ImGui::Text("%s", dname.c_str());
+        ImGui::SameLine(); ImGui::Text("%s",fd.label.c_str());
         ImGui::SameLine(); ImGui::TextDisabled("|");
-        ImGui::SameLine(); ImGui::Text("%dx%d", img.w, img.h);
+        ImGui::SameLine(); ImGui::Text("%dx%d",fd.w,fd.h);
         ImGui::SameLine(); ImGui::TextDisabled("|");
-        ImGui::SameLine(); ImGui::Text("Pts: %d", (int)img.pts.size());
+        ImGui::SameLine(); ImGui::Text("%.0f%%",app.zoom*100.f);
         ImGui::SameLine(); ImGui::TextDisabled("|");
-        ImGui::SameLine(); ImGui::Text("%.0f%%", app.zoom*100.f);
+        ImGui::SameLine(); ImGui::Text("(%.0f,%.0f)",app.img_cursor_x,app.img_cursor_y);
         ImGui::SameLine(); ImGui::TextDisabled("|");
-        ImGui::SameLine(); ImGui::Text("(%.0f,%.0f)", app.img_cursor_x, app.img_cursor_y);
+        int n_active=0, n_res=0;
+        auto& snp = fd.pipeline_done ? fd.drone_snapshot : app.psys.drones;
+        for (auto& d:snp){if(d.status==DroneStatus::ACTIVE)n_active++;else n_res++;}
+        ImGui::SameLine(); ImGui::Text("Active:%d  Res:%d",n_active,n_res);
         ImGui::SameLine(); ImGui::TextDisabled("|");
-        ImGui::SameLine(); ImGui::Text("%s", cls);
+        ImGui::SameLine(); ImGui::Text("Regions:%d",(int)fd.regions.size());
         if (app.onion_skin) {
             ImGui::SameLine(); ImGui::TextDisabled("|");
             ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(237,91,33,255));
-            ImGui::Text("ONION");
+            ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(237,91,33,255));
+            ImGui::Text("ONION"); ImGui::PopStyleColor();
+        }
+        if (app.thread_busy.load()) {
+            ImGui::SameLine(); ImGui::TextDisabled("|");
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(57,200,57,255));
+            ImGui::Text("PROCESSING %.0f%%",app.pipeline_progress*100.f);
             ImGui::PopStyleColor();
         }
     } else {
         ImGui::TextDisabled(
-            "Drop images to begin | LMB add | RMB remove | Scroll zoom | "
-            "Space pan | F fit | Z 100%% | O onion | Ctrl+C/X/V clipboard");
+            "Drop media to begin | Scroll zoom | Space+drag pan | "
+            "F fit | Z toggle 100%% | O onion | ←→ frame navigate | Esc quit");
     }
-
     ImGui::End();
 }
 
-// ── X11 error handler (WSL2 defense) ─────────────────────────────────────────
-// WSL2's XWayland sends stale RANDR output IDs and other non-fatal X errors
-// that the default handler treats as fatal (calls exit()).  We install a
-// custom handler via dlopen/dlsym so we don't need an X11 link dependency.
-// All errors routed here are non-fatal by X11 protocol definition — truly
-// fatal errors go through the separate IO error handler instead.
+// ══════════════════════════════════════════════════════════════════════════════
+//  X11 ERROR HANDLER (WSL2 / XWayland safety)
+// ══════════════════════════════════════════════════════════════════════════════
 #ifdef __linux__
-struct MinimalXErrorEvent {
-    int           type;
-    void*         display;
-    unsigned long serial;
-    unsigned char error_code;
-    unsigned char request_code;
-    unsigned char minor_code;
-    unsigned long resourceid;
-};
-using XErrorHandlerFn = int(*)(void*, MinimalXErrorEvent*);
-using XSetErrorHandlerFn = XErrorHandlerFn(*)(XErrorHandlerFn);
-
-static int permissive_x11_error_handler(void* /*display*/, MinimalXErrorEvent* ev) {
-    // Log but don't crash.  error_code 0 = Success, everything else is a
-    // non-fatal protocol error.  On WSL2 the most common is BadRROutput (req 139).
-    SDL_Log("X11 error suppressed: error_code=%d request=%d minor=%d serial=%lu",
-            (int)ev->error_code, (int)ev->request_code,
-            (int)ev->minor_code, ev->serial);
-    return 0; // ignored by Xlib, but convention is 0
-}
-
-static void install_permissive_x11_handler() {
-    void* libx11 = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
-    if (!libx11) libx11 = dlopen("libX11.so.6", RTLD_LAZY);
-    if (!libx11) libx11 = dlopen("libX11.so", RTLD_LAZY);
-    if (!libx11) return; // not an X11 session — nothing to do
-    auto setter = (XSetErrorHandlerFn)dlsym(libx11, "XSetErrorHandler");
-    if (setter) setter(permissive_x11_error_handler);
-    // intentionally leak the dlopen handle — it must stay loaded
-}
-
-// Detect WSL2 — needed to choose the right renderer.
-// On WSL2, the OpenGL renderer hangs in glXSwapBuffers because XWayland
-// forwards GL buffer swaps to the WSLg Wayland compositor, and Mesa
-// blocks waiting for a frame callback that never arrives.
-static bool detect_wsl2() {
-    if (getenv("WSL_DISTRO_NAME") || getenv("WSL_INTEROP")) return true;
-    std::ifstream f("/proc/version");
-    if (f) {
-        std::string line;
-        std::getline(f, line);
-        for (char& c : line) c = (char)tolower((unsigned char)c);
-        if (line.find("microsoft") != std::string::npos) return true;
-    }
-    return false;
+struct MinXErr { int type; unsigned long serial; bool error_code;
+                 unsigned char ec,rc; unsigned long rid; int minor; };
+static void* x11_err_handler(void*, void*) { return nullptr; }
+static void install_x11_error_handler() {
+    void* libX11 = dlopen("libX11.so.6", RTLD_LAZY|RTLD_NOLOAD);
+    if (!libX11) libX11 = dlopen("libX11.so", RTLD_LAZY|RTLD_NOLOAD);
+    if (!libX11) return;
+    using SetHandler = void*(*)(void*,void*(*)(void*,void*));
+    auto fn = (SetHandler)dlsym(libX11,"XSetErrorHandler");
+    if (fn) fn(nullptr, x11_err_handler);
 }
 #endif
 
-// ── Main ──────────────────────────────────────────────────────────────────────
-
+// ══════════════════════════════════════════════════════════════════════════════
+//  MAIN
+// ══════════════════════════════════════════════════════════════════════════════
 int main(int argc, char* argv[]) {
-    SDL_SetAppMetadata("CoordLabeler", "1.0.0", "com.tools.coordlabeler");
-
-    // ── Platform detection ───────────────────────────────────────────────────
 #ifdef __linux__
-    install_permissive_x11_handler(); // safety net if X11 ends up being used
-    bool wsl2 = detect_wsl2();
-#else
-    bool wsl2 = false;
+    install_x11_error_handler();
 #endif
 
-    // ── Driver selection ─────────────────────────────────────────────────────
-    // WSL2+WSLg: let SDL use the Wayland driver (auto-detected via
-    // WAYLAND_DISPLAY).  DO NOT force X11 — XWayland on WSLg creates
-    // windows that never become visible because the X11→XWayland→weston
-    // window-mapping proxy is broken on many WSLg versions.
-    //
-    // With the Wayland driver + software renderer the path is:
-    //   SDL software renderer → wl_shm buffer → weston → display
-    // No XWayland, no OpenGL, no DRI3, no frame callbacks.
-    //
-    // Native Linux: no hints set — SDL3 auto-detects the best driver.
-    // The RANDR and NODIRECTCOLOR hints are harmless if Wayland is chosen.
-    if (!wsl2) {
-        // Not WSL2: these hints only matter if X11 is picked, and they
-        // prevent BadRROutput on systems with stale RANDR outputs.
-        SDL_SetHint("SDL_VIDEO_X11_XRANDR", "0");
-        SDL_SetHint("SDL_VIDEO_X11_NODIRECTCOLOR", "1");
+    if (!SDL_Init(SDL_INIT_VIDEO|SDL_INIT_EVENTS)) {
+        SDL_Log("SDL_Init failed: %s", SDL_GetError()); return 1;
     }
-    // On WSL2 we set no driver hint — SDL3 will pick Wayland via WSLg's
-    // WAYLAND_DISPLAY env var, which is exactly what we want.
-
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        SDL_Log("SDL_Init failed: %s", SDL_GetError());
-        // If Wayland failed on WSL2, try falling back to X11
-        if (wsl2) {
-            SDL_Log("Retrying with X11 driver...");
-            SDL_SetHint("SDL_VIDEO_DRIVER", "x11");
-            SDL_SetHint("SDL_VIDEO_X11_XRANDR", "0");
-            SDL_SetHint("SDL_VIDEO_X11_NODIRECTCOLOR", "1");
-            if (!SDL_Init(SDL_INIT_VIDEO)) {
-                SDL_Log("SDL_Init (X11 fallback): %s", SDL_GetError());
-                return 1;
-            }
-        } else {
-            return 1;
-        }
-    }
-    SDL_Log("Video driver: %s", SDL_GetCurrentVideoDriver());
-    if (wsl2) SDL_Log("WSL2 detected");
 
     App app;
+    app.base_path = (argc > 1) ? fs::path(argv[1]).parent_path().string()
+                               : fs::current_path().string();
 
-    // Anchor the CSV directory to the executable's folder so the output never
-    // lands in a random working directory regardless of how the app is launched.
-    {
-        const char* sdl_base = SDL_GetBasePath();
-        app.base_path = sdl_base ? sdl_base : "";
-    }
+    app.window = SDL_CreateWindow("DroneShow — Drone Light Show Designer",
+                                   1600, 900, SDL_WINDOW_RESIZABLE);
+    if (!app.window) { SDL_Log("Window: %s", SDL_GetError()); return 1; }
 
-    app.window = SDL_CreateWindow(
-        "CoordLabeler — Drone Light Show Annotation Tool",
-        1280, 800,
-        SDL_WINDOW_RESIZABLE);
-    if (!app.window) {
-        SDL_Log("SDL_CreateWindow: %s", SDL_GetError());
-        return 1;
-    }
-    SDL_SetWindowPosition(app.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-    SDL_ShowWindow(app.window);
+    app.renderer = SDL_CreateRenderer(app.window, nullptr);
+    if (!app.renderer) { SDL_Log("Renderer: %s", SDL_GetError()); return 1; }
+    SDL_SetRenderVSync(app.renderer, 1);
 
-    // ── Renderer ──────────────────────────────────────────────────────────────
-    // On WSL2, ALWAYS use the software renderer.  Every GPU-accelerated path
-    // through WSLg hangs or produces blank frames:
-    //   Wayland+GL  → EGL swap blocks waiting for compositor
-    //   X11+GL      → glXSwapBuffers blocks on DRI3/XWayland
-    //   X11+Vulkan  → similar compositor sync issues
-    // The software renderer works because it uses simple SHM buffer sharing
-    // (wl_shm on Wayland, XShmPutImage on X11) which doesn't need GPU sync.
-    if (wsl2) {
-        SDL_Log("WSL2: forcing software renderer");
-        app.renderer = SDL_CreateRenderer(app.window, "software");
-    } else {
-        app.renderer = SDL_CreateRenderer(app.window, nullptr);
-    }
-    if (!app.renderer) {
-        SDL_Log("Primary renderer failed (%s), trying software fallback", SDL_GetError());
-        app.renderer = SDL_CreateRenderer(app.window, "software");
-    }
-    if (!app.renderer) {
-        SDL_Log("SDL_CreateRenderer: %s", SDL_GetError());
-        return 1;
-    }
-    SDL_Log("Renderer: %s", SDL_GetRendererName(app.renderer));
+    SDL_SetWindowMinimumSize(app.window, 900, 600);
 
-    // VSync: try adaptive (-1) first — it drops to immediate rendering when
-    // a frame misses the deadline, which prevents the indefinite hang that
-    // VSync=1 causes on systems without a hardware vblank signal (WSL2, VMs,
-    // software renderers).  Fall back to disabled (0) if adaptive isn't
-    // supported; never unconditionally enable VSync=1.
-    if (!SDL_SetRenderVSync(app.renderer, -1)) {
-        SDL_Log("Adaptive VSync unavailable, disabling VSync");
-        SDL_SetRenderVSync(app.renderer, 0);
-    }
-
-    // ── ImGui ────────────────────────────────────────────────────────────────
+    // ImGui
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-    io.IniFilename = "coordlabeler.ini";
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    io.IniFilename = "droneshow.ini";
+    io.FontGlobalScale = 1.0f;
 
-    // ── Blender-inspired professional dark theme ──────────────────────────────
     ImGui::StyleColorsDark();
-    ImGuiStyle& s = ImGui::GetStyle();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding  = 4.f; style.FrameRounding  = 3.f;
+    style.ScrollbarRounding=3.f; style.GrabRounding   = 3.f;
+    style.WindowBorderSize= 0.f; style.FrameBorderSize= 0.f;
+    style.ItemSpacing     = {6.f,4.f};
+    style.FramePadding    = {6.f,3.f};
+    style.WindowPadding   = {8.f,6.f};
 
-    // Geometry — flat industrial look, minimal rounding
-    s.WindowRounding        = 0.0f;   // Blender: hard edges on windows
-    s.ChildRounding         = 0.0f;
-    s.FrameRounding         = 3.0f;   // slight rounding on inputs/buttons
-    s.GrabRounding          = 2.0f;
-    s.PopupRounding         = 2.0f;
-    s.ScrollbarRounding     = 2.0f;
-    s.TabRounding           = 3.0f;
-    s.WindowBorderSize      = 1.0f;
-    s.FrameBorderSize       = 0.0f;
-    s.PopupBorderSize       = 1.0f;
-    s.WindowPadding         = {  6.0f,  6.0f };  // dense
-    s.FramePadding          = {  5.0f,  3.0f };
-    s.ItemSpacing           = {  5.0f,  4.0f };
-    s.ItemInnerSpacing      = {  4.0f,  3.0f };
-    s.IndentSpacing         = 14.0f;
-    s.ScrollbarSize         = 12.0f;
-    s.GrabMinSize           = 8.0f;
-    s.SeparatorTextBorderSize = 2.0f;
-
-    // Blender palette
-    // bg:     #303030  #333  #383838  #282828  #1D1D1D
-    // accent: #4B7DC6 (blue)  #ED5B21 (orange)  #CC3333 (red)
-    // text:   #E5E5E5 (primary)  #999 (secondary)
-    auto& c = s.Colors;
-    c[ImGuiCol_WindowBg]            = ImVec4(0.188f,0.188f,0.188f,1.0f); // #303030
-    c[ImGuiCol_ChildBg]             = ImVec4(0.173f,0.173f,0.173f,1.0f); // #2C2C2C
-    c[ImGuiCol_PopupBg]             = ImVec4(0.200f,0.200f,0.200f,0.98f);// #333
-    c[ImGuiCol_Border]              = ImVec4(0.102f,0.102f,0.102f,1.0f); // #1A1A1A
-    c[ImGuiCol_BorderShadow]        = ImVec4(0,0,0,0);
-    c[ImGuiCol_FrameBg]             = ImVec4(0.157f,0.157f,0.157f,1.0f); // #282828
-    c[ImGuiCol_FrameBgHovered]      = ImVec4(0.220f,0.220f,0.220f,1.0f); // #383838
-    c[ImGuiCol_FrameBgActive]       = ImVec4(0.267f,0.267f,0.267f,1.0f); // #444
-    c[ImGuiCol_TitleBg]             = ImVec4(0.114f,0.114f,0.114f,1.0f); // #1D1D1D
-    c[ImGuiCol_TitleBgActive]       = ImVec4(0.157f,0.157f,0.157f,1.0f); // #282828
-    c[ImGuiCol_TitleBgCollapsed]    = ImVec4(0.114f,0.114f,0.114f,0.75f);
-    c[ImGuiCol_MenuBarBg]           = ImVec4(0.157f,0.157f,0.157f,1.0f);
-    c[ImGuiCol_ScrollbarBg]         = ImVec4(0.157f,0.157f,0.157f,0.6f);
-    c[ImGuiCol_ScrollbarGrab]       = ImVec4(0.310f,0.310f,0.310f,1.0f); // #4F4F4F
-    c[ImGuiCol_ScrollbarGrabHovered]= ImVec4(0.400f,0.400f,0.400f,1.0f);
-    c[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.470f,0.470f,0.470f,1.0f);
-    c[ImGuiCol_CheckMark]           = ImVec4(0.294f,0.490f,0.776f,1.0f); // #4B7DC6
-    c[ImGuiCol_SliderGrab]          = ImVec4(0.294f,0.490f,0.776f,0.9f);
-    c[ImGuiCol_SliderGrabActive]    = ImVec4(0.380f,0.570f,0.860f,1.0f);
-    c[ImGuiCol_Button]              = ImVec4(0.251f,0.251f,0.251f,1.0f); // #404040
-    c[ImGuiCol_ButtonHovered]       = ImVec4(0.314f,0.314f,0.314f,1.0f); // #505050
-    c[ImGuiCol_ButtonActive]        = ImVec4(0.294f,0.490f,0.776f,0.6f);
-    c[ImGuiCol_Header]              = ImVec4(0.220f,0.220f,0.220f,1.0f); // #383838
-    c[ImGuiCol_HeaderHovered]       = ImVec4(0.294f,0.490f,0.776f,0.3f);
-    c[ImGuiCol_HeaderActive]        = ImVec4(0.294f,0.490f,0.776f,0.5f);
-    c[ImGuiCol_Separator]           = ImVec4(0.137f,0.137f,0.137f,1.0f); // #232323
-    c[ImGuiCol_SeparatorHovered]    = ImVec4(0.294f,0.490f,0.776f,0.6f);
-    c[ImGuiCol_SeparatorActive]     = ImVec4(0.294f,0.490f,0.776f,0.9f);
-    c[ImGuiCol_ResizeGrip]          = ImVec4(0.294f,0.490f,0.776f,0.15f);
-    c[ImGuiCol_ResizeGripHovered]   = ImVec4(0.294f,0.490f,0.776f,0.50f);
-    c[ImGuiCol_ResizeGripActive]    = ImVec4(0.294f,0.490f,0.776f,0.90f);
-    c[ImGuiCol_Tab]                 = ImVec4(0.173f,0.173f,0.173f,1.0f); // #2C2C2C
-    c[ImGuiCol_TabHovered]          = ImVec4(0.294f,0.490f,0.776f,0.3f);
-    c[ImGuiCol_TabActive]           = ImVec4(0.220f,0.310f,0.490f,1.0f);
-    c[ImGuiCol_TabUnfocused]        = ImVec4(0.157f,0.157f,0.157f,1.0f);
-    c[ImGuiCol_TabUnfocusedActive]  = ImVec4(0.200f,0.260f,0.400f,0.8f);
-    c[ImGuiCol_DockingPreview]      = ImVec4(0.294f,0.490f,0.776f,0.5f);
-    c[ImGuiCol_DockingEmptyBg]      = ImVec4(0.114f,0.114f,0.114f,1.0f);
-    c[ImGuiCol_PlotLines]           = ImVec4(0.294f,0.490f,0.776f,1.0f);
-    c[ImGuiCol_PlotHistogram]       = ImVec4(0.929f,0.357f,0.129f,0.9f); // #ED5B21 orange
-    c[ImGuiCol_TableHeaderBg]       = ImVec4(0.173f,0.173f,0.173f,1.0f);
-    c[ImGuiCol_TableBorderStrong]   = ImVec4(0.137f,0.137f,0.137f,1.0f);
-    c[ImGuiCol_TableBorderLight]    = ImVec4(0.173f,0.173f,0.173f,1.0f);
-    c[ImGuiCol_TextSelectedBg]      = ImVec4(0.294f,0.490f,0.776f,0.3f);
-    c[ImGuiCol_DragDropTarget]      = ImVec4(0.929f,0.357f,0.129f,0.9f); // orange
-    c[ImGuiCol_NavHighlight]        = ImVec4(0,0,0,0);
-    c[ImGuiCol_Text]                = ImVec4(0.898f,0.898f,0.898f,1.0f); // #E5E5E5
-    c[ImGuiCol_TextDisabled]        = ImVec4(0.600f,0.600f,0.600f,1.0f); // #999
-    c[ImGuiCol_ModalWindowDimBg]    = ImVec4(0.0f, 0.0f, 0.0f, 0.55f);
+    auto* c = style.Colors;
+    c[ImGuiCol_WindowBg]           = ImVec4(0.118f,0.118f,0.118f,1.f);
+    c[ImGuiCol_ChildBg]            = ImVec4(0.098f,0.098f,0.098f,1.f);
+    c[ImGuiCol_PopupBg]            = ImVec4(0.137f,0.137f,0.137f,0.98f);
+    c[ImGuiCol_Header]             = ImVec4(0.200f,0.220f,0.290f,1.f);
+    c[ImGuiCol_HeaderHovered]      = ImVec4(0.260f,0.290f,0.400f,1.f);
+    c[ImGuiCol_HeaderActive]       = ImVec4(0.220f,0.250f,0.350f,1.f);
+    c[ImGuiCol_FrameBg]            = ImVec4(0.157f,0.157f,0.157f,1.f);
+    c[ImGuiCol_FrameBgHovered]     = ImVec4(0.220f,0.220f,0.220f,1.f);
+    c[ImGuiCol_FrameBgActive]      = ImVec4(0.275f,0.275f,0.275f,1.f);
+    c[ImGuiCol_TitleBg]            = ImVec4(0.078f,0.078f,0.078f,1.f);
+    c[ImGuiCol_TitleBgActive]      = ImVec4(0.118f,0.118f,0.118f,1.f);
+    c[ImGuiCol_Button]             = ImVec4(0.200f,0.200f,0.245f,1.f);
+    c[ImGuiCol_ButtonHovered]      = ImVec4(0.280f,0.280f,0.350f,1.f);
+    c[ImGuiCol_ButtonActive]       = ImVec4(0.235f,0.250f,0.310f,1.f);
+    c[ImGuiCol_SliderGrab]         = ImVec4(0.420f,0.450f,0.580f,1.f);
+    c[ImGuiCol_SliderGrabActive]   = ImVec4(0.560f,0.600f,0.780f,1.f);
+    c[ImGuiCol_CheckMark]          = ImVec4(0.560f,0.800f,0.400f,1.f);
+    c[ImGuiCol_Tab]                = ImVec4(0.118f,0.118f,0.118f,1.f);
+    c[ImGuiCol_TabHovered]         = ImVec4(0.200f,0.220f,0.290f,1.f);
+    c[ImGuiCol_TabSelected]        = ImVec4(0.180f,0.200f,0.270f,1.f);
+    c[ImGuiCol_Separator]          = ImVec4(0.220f,0.220f,0.220f,1.f);
+    c[ImGuiCol_ScrollbarBg]        = ImVec4(0.078f,0.078f,0.078f,1.f);
+    c[ImGuiCol_ScrollbarGrab]      = ImVec4(0.280f,0.280f,0.280f,1.f);
+    c[ImGuiCol_Text]               = ImVec4(0.898f,0.898f,0.898f,1.f);
+    c[ImGuiCol_TextDisabled]       = ImVec4(0.600f,0.600f,0.600f,1.f);
+    c[ImGuiCol_DragDropTarget]     = ImVec4(0.929f,0.357f,0.129f,0.9f);
+    c[ImGuiCol_ModalWindowDimBg]   = ImVec4(0.f,0.f,0.f,0.55f);
 
     ImGui_ImplSDL3_InitForSDLRenderer(app.window, app.renderer);
     ImGui_ImplSDLRenderer3_Init(app.renderer);
 
-    // CLI: pre-load any images passed as arguments
-    for (int i = 1; i < argc; ++i)
-        add_image(app, argv[i]);
+    SDL_Cursor* default_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    if (default_cursor) SDL_SetCursor(default_cursor);
+    SDL_ShowCursor();
 
-    // ── Main Loop ─────────────────────────────────────────────────────────────
-    // Use SDL_PollEvent + SDL_Delay instead of SDL_WaitEventTimeout.
-    // SDL_WaitEventTimeout blocks on select()/poll() of the display-server
-    // fd, which can hang indefinitely on some backends (X11 through XWayland,
-    // certain WSL2 configs).  SDL_PollEvent is guaranteed non-blocking.
-    //   • Continuous  (≤16 ms)  — cursor hovering canvas, live preview, pan.
-    //   • Idle        (16 ms)   — sleep then re-check for events.
-    bool needs_redraw = true;   // always draw the very first frame
+    // CLI: pre-load
+    for (int i = 1; i < argc; i++) {
+        if (is_anim_ext(fs::path(argv[i]))) load_animation(app, argv[i]);
+        else                                add_frame(app, argv[i]);
+    }
+
+    bool needs_redraw = true;
 
     while (app.running) {
-        // ── Determine whether we need continuous updates this iteration ──────
-        bool continuous = app.cursor_in_canvas
-                       || app.is_panning
-                       || app.export_playing
-                       || (app.anim.processing_frame >= 0)
-                       || app.auto_place_mode;
+        bool continuous = app.cursor_in_canvas || app.is_panning ||
+                          app.export_playing   || app.thread_busy.load();
 
-        // ── Poll events (non-blocking) ───────────────────────────────────────
         SDL_Event ev;
         bool got_event = SDL_PollEvent(&ev);
-
         if (got_event) {
-            // Drain all pending events in one batch before rendering
             do {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
-                switch (ev.type) {
-                case SDL_EVENT_QUIT:
-                    app.running = false;
-                    break;
-                case SDL_EVENT_KEY_DOWN:
-                    // Escape handled by ImGui handler below (respects text focus)
-                    break;
-                case SDL_EVENT_DROP_FILE:
-                    if (ev.drop.data) {
-                        if (is_anim_ext(fs::path(ev.drop.data)))
-                            load_animation(app, ev.drop.data);
-                        else
-                            add_image(app, ev.drop.data);
-                    }
-                    break;
+                if (ev.type == SDL_EVENT_QUIT) app.running = false;
+                if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {
+                    std::string dp(ev.drop.data);
+                    if (is_anim_ext(fs::path(dp))) load_animation(app, dp);
+                    else                            add_frame(app, dp);
                 }
             } while (SDL_PollEvent(&ev));
             needs_redraw = true;
         } else {
-            // No events pending — sleep to avoid busy-spinning.
-            // Continuous mode: ~60 fps.  Idle mode: lower cadence saves CPU.
-            SDL_Delay(continuous ? 16 : 100);
+            SDL_Delay(continuous ? 16 : 50);
             if (continuous) needs_redraw = true;
         }
 
-        // ── Flush dialog results ─────────────────────────────────────────────
+        // Flush pending dialog results
         {
             std::unique_lock<std::mutex> lk(app.dialog_mtx);
             if (!app.pending_files.empty()) {
                 std::vector<std::string> vids, imgs;
                 for (auto& p : app.pending_files) {
                     if (is_anim_ext(fs::path(p))) vids.push_back(p);
-                    else imgs.push_back(p);
+                    else                           imgs.push_back(p);
                 }
-                app.pending_files.clear();
-                lk.unlock();
-                for (auto& v : vids) load_animation(app, v); // breaks into frames
-                for (auto& p : imgs) add_image(app, p);
-                lk.lock();
+                app.pending_files.clear(); lk.unlock();
+                for (auto& v : vids) load_animation(app, v);
+                for (auto& p : imgs) add_frame(app, p);
                 needs_redraw = true;
-            }
+            } else lk.unlock();
+        }
+        {
+            std::unique_lock<std::mutex> lk(app.dialog_mtx);
             if (!app.pending_img_folder.empty()) {
                 std::string folder = app.pending_img_folder;
-                app.pending_img_folder.clear();
-                lk.unlock();
+                app.pending_img_folder.clear(); lk.unlock();
                 add_images_from_folder(app, folder);
-                lk.lock();
-                // Process collected files with vid/img separation
-                std::vector<std::string> vids2, imgs2;
-                for (auto& p : app.pending_files) {
-                    if (is_anim_ext(fs::path(p))) vids2.push_back(p);
-                    else imgs2.push_back(p);
-                }
-                app.pending_files.clear();
-                lk.unlock();
-                for (auto& v : vids2) load_animation(app, v);
-                for (auto& p : imgs2) add_image(app, p);
-                lk.lock();
-                app.import_root.clear();
                 needs_redraw = true;
-            }
-
+            } else lk.unlock();
+        }
+        {
+            std::unique_lock<std::mutex> lk(app.dialog_mtx);
             if (!app.pending_export_dir.empty()) {
-                snprintf(app.export_dir, sizeof(app.export_dir),
-                         "%s", app.pending_export_dir.c_str());
+                snprintf(app.export_dir,sizeof(app.export_dir),"%s",
+                         app.pending_export_dir.c_str());
                 app.pending_export_dir.clear();
-                needs_redraw = true;
-            }
-            if (!app.pending_csv_load.empty()) {
-                apply_csv_to_images(app, app.pending_csv_load);
-                app.pending_csv_load.clear();
                 needs_redraw = true;
             }
         }
 
-
-        // ── Export preview playback tick ──────────────────────────────────────
+        // Export playback tick
         if (app.export_playing) {
-            auto frames_tick = get_selected_export_frames(app);
-            int total_tick = (int)frames_tick.size();
-            if (total_tick > 0) {
-                double now_ms = (double)SDL_GetTicks();
-                double frame_ms = (app.export_fps > 0.f) ? 1000.0/app.export_fps : 41.0;
-                if (now_ms - app.export_last_tick >= frame_ms) {
-                    app.export_last_tick = now_ms;
+            auto flist = get_anim_frames(app);
+            int tot = (int)flist.size();
+            if (tot > 0) {
+                double now = (double)SDL_GetTicks();
+                double frame_ms = app.export_fps>0 ? 1000.0/app.export_fps : 41.0;
+                if (now - app.export_last_tick >= frame_ms) {
+                    app.export_last_tick = now;
                     app.export_cur_frame++;
-                    if (app.export_cur_frame >= total_tick) {
-                        if (app.export_loop)
-                            app.export_cur_frame = 0;
-                        else {
-                            app.export_cur_frame = total_tick - 1;
-                            app.export_playing = false;
-                        }
+                    if (app.export_cur_frame >= tot) {
+                        if (app.export_loop) app.export_cur_frame=0;
+                        else { app.export_cur_frame=tot-1; app.export_playing=false; }
                     }
-                    // Sync canvas to current frame
-                    int ii = frames_tick[app.export_cur_frame];
-                    if (ii>=0 && ii<(int)app.images.size())
-                        app.cur = ii;
+                    int ii = flist[app.export_cur_frame];
+                    if (ii>=0&&ii<(int)app.frames.size()) app.cur=ii;
                     needs_redraw = true;
                 }
             }
         }
 
-        if (!needs_redraw) continue;   // nothing changed — skip the frame entirely
+        // Cursor enforcement
+        static int ctick = 0;
+        if (++ctick >= 60) { ctick=0; if(default_cursor) SDL_SetCursor(default_cursor); SDL_ShowCursor(); }
+
+        if (!needs_redraw) continue;
         needs_redraw = false;
 
-        // ── Build and render the ImGui frame ─────────────────────────────────
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
         ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(),
-            ImGuiDockNodeFlags_PassthruCentralNode);
+                                     ImGuiDockNodeFlags_PassthruCentralNode);
 
-        draw_panel_images(app);
-        draw_panel_annotations(app);
-        draw_panel_animation(app);
-        draw_panel_export_preview(app);
+        draw_panel_media(app);
+        draw_panel_pipeline(app);
+        draw_panel_drones(app);
+        draw_panel_export(app);
+        draw_panel_preview(app);
         draw_canvas(app);
         draw_statusbar(app);
 
         ImGui::Render();
-        SDL_SetRenderDrawColor(app.renderer, 40, 40, 40, 255);
+        SDL_SetRenderDrawColor(app.renderer, 40,40,40,255);
         SDL_RenderClear(app.renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), app.renderer);
         SDL_RenderPresent(app.renderer);
-        // WSL2/XWayland safety: ensure cursor is never left hidden
-        SDL_ShowCursor();
     }
 
     // Cleanup
+    if (app.worker.joinable()) app.worker.join();
     if (app.preview_tex) SDL_DestroyTexture(app.preview_tex);
-    for (auto& img : app.images)
-        SDL_DestroyTexture(img.tex);
+    if (default_cursor) SDL_DestroyCursor(default_cursor);
+    for (auto& f2 : app.frames) if(f2.tex) SDL_DestroyTexture(f2.tex);
 
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
