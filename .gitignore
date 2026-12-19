@@ -10,3 +10,4 @@ imgui/
 readcharacters.py
 stb_image.h
 stb_image_write.h
+/web/dist/

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CoordLabeler · DroneShow</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark">✣</span><div><strong>CoordLabeler</strong><small>DroneShow designer</small></div></div>
+    <div id="engineState" class="engine-state" role="status">Loading C++ engine…</div>
+    <a class="source" href="https://github.com/chang4oh/CoordLabeler" target="_blank" rel="noopener">Source code ↗</a>
+  </header>
+  <main>
+    <aside class="left">
+      <section class="panel">
+        <h2>Media</h2>
+        <div id="drop" tabindex="0"><strong>Drop media here</strong><small>Images, GIF, video supported by browser</small></div>
+        <div class="buttons"><button id="files">Open files</button><button id="folder">Open folder</button></div>
+        <input id="fileInput" type="file" accept="image/*,video/*,.bmp,.tga" multiple hidden>
+        <input id="folderInput" type="file" webkitdirectory multiple hidden>
+        <div class="meta"><span id="frameCount">0 frames</span><button id="clear" class="quiet">Clear</button></div>
+        <div id="frames" class="frame-list"></div>
+      </section>
+      <section class="panel">
+        <h2>Pipeline</h2>
+        <label>Fleet size <input id="drones" type="number" min="2" max="2000" value="300"></label>
+        <h3>Perception</h3>
+        <label>Edge threshold <output id="edgeValue"></output><input id="edge" type="range" min="10" max="120" value="45"></label>
+        <label>Background threshold <output id="backgroundValue"></output><input id="background" type="range" min="180" max="254" value="230"></label>
+        <label>Minimum region (px) <input id="minRegion" type="number" min="10" max="5000" value="80"></label>
+        <h3>Persistence and spacing</h3>
+        <label>Epsilon (px) <output id="epsilonValue"></output><input id="epsilon" type="range" min=".1" max="5" step=".1" value=".5"></label>
+        <label>Min spacing (px) <output id="spacingValue"></output><input id="spacing" type="range" min="1" max="30" step=".5" value="5"></label>
+        <label>Smoothing <output id="smoothingValue"></output><input id="smoothing" type="range" min="0" max=".8" step=".05" value=".2"></label>
+        <progress id="progress" max="100" value="0"></progress>
+        <button id="run" class="primary" disabled>Run full pipeline</button>
+        <button id="perception" disabled>Perception + segmentation</button>
+        <button id="cancel" hidden>Cancel processing</button>
+        <p id="status" role="status">Load media to begin. Files stay in your browser.</p>
+      </section>
+    </aside>
+    <section class="center">
+      <div class="canvas-header"><div><h2>Canvas</h2><span id="frameInfo">No frame loaded</span></div><div class="buttons"><button id="fit">Fit</button><button id="actual">100%</button></div></div>
+      <div id="viewport">
+        <canvas id="canvas" aria-label="Image and drone point preview"></canvas>
+        <div id="empty"><span class="empty-icon">✣</span><strong>Start with an image or video</strong><span>Drop files or open media to generate a drone formation.</span><button id="emptyOpen" class="primary">Open media</button></div>
+      </div>
+      <div class="timeline">
+        <div class="timeline-top"><button id="prev" title="Previous frame">‹</button><button id="play">▶ Play</button><button id="next" title="Next frame">›</button><input id="seek" type="range" min="0" max="0" value="0" aria-label="Timeline"><span id="position">0 / 0</span></div>
+        <div class="timeline-bottom"><span id="metrics">Active: — · Reserved: — · Regions: —</span><span>Scroll to zoom · drag to pan</span></div>
+      </div>
+    </section>
+    <aside class="right">
+      <section class="panel">
+        <h2>View</h2>
+        <label class="checkbox"><input id="reserved" type="checkbox" checked> Show reserved drones</label>
+        <label class="checkbox"><input id="edges" type="checkbox"> Edge map</label>
+        <label class="checkbox"><input id="regions" type="checkbox"> Region overlay</label>
+        <h3>Render mode</h3>
+        <div class="segmented" id="modes"><button data-mode="drones">Drones</button><button data-mode="images">Image</button><button data-mode="combined" class="selected">Both</button></div>
+        <label>Dot size (px) <output id="dotSizeValue"></output><input id="dotSize" type="range" min="1" max="30" value="3"></label>
+        <label>Opacity <output id="opacityValue"></output><input id="opacity" type="range" min=".1" max="1" step=".05" value="1"></label>
+        <label>Border <output id="borderValue"></output><input id="border" type="range" min="0" max="6" step=".5" value="0"></label>
+        <label>Shape <select id="shape"><option value="circle">Circle</option><option value="square">Square</option></select></label>
+        <label>Background <input id="backgroundColor" type="color" value="#000000"></label>
+        <label class="checkbox"><input id="onion" type="checkbox"> Onion skin</label>
+      </section>
+      <section class="panel">
+        <h2>Drones <span id="droneCount"></span></h2>
+        <div id="droneList" class="drone-list">Run the pipeline to inspect drone coordinates.</div>
+      </section>
+      <section class="panel">
+        <h2>Export</h2>
+        <label>Frames per second <input id="fps" type="number" min="1" max="60" value="24"></label>
+        <label>Filename <input id="name" type="text" value="droneshow" maxlength="80"></label>
+        <button id="csv" disabled>Download drone CSV</button>
+        <button id="png" disabled>Download current PNG</button>
+        <button id="video" disabled>Render WebM video</button>
+        <p>Coordinates are image-space pixels. This is a design tool, not a flight-safety validator.</p>
+      </section>
+    </aside>
+  </main>
+  <script src="app.js" defer></script>
+</body>
+</html>

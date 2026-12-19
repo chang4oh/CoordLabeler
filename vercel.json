@@ -1,0 +1,12 @@
+{
+  "framework": null,
+  "installCommand": "true",
+  "buildCommand": "bash web/build.sh",
+  "outputDirectory": "web/dist",
+  "headers": [
+    {
+      "source": "/engine.wasm",
+      "headers": [{"key": "Content-Type", "value": "application/wasm"}]
+    }
+  ]
+}

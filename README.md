@@ -102,3 +102,36 @@ All coordinates are in **image-space pixels** with the origin at the top-left co
 - Window layout is persisted in `coordlabeler.ini` (auto-created next to the binary)
 - Annotations are held in memory — **export before closing**
 - Supported formats: JPEG, PNG, BMP, TGA, GIF
+
+
+## DroneShow browser edition
+
+The current source includes the DroneShow image-to-drone processing pipeline. The browser edition shares the C++ algorithm implementation in `pipeline.hpp` with the SDL3 desktop application; it uses Emscripten/WebAssembly in a Web Worker instead of the native SDL3 window. The existing desktop CMake build is unchanged.
+
+### Build the web edition
+
+With Emscripten SDK 4.0.10 activated (the build script also installs that version if needed):
+
+```bash
+bash web/build.sh
+python -m http.server 8000 --directory web/dist
+```
+
+Visit http://localhost:8000. Vercel builds the same frontend using `vercel.json`.
+
+### Browser edition features and limits
+
+- Image and browser-decodable video input, with video sampled at 12 frames/s; animated GIF uses ImageDecoder when supported.
+- Shared C++ Sobel edge detection, region segmentation, drone budget planning, persistent identities, temporal processing, and coordinate/color output.
+- Frame navigation, pan/zoom, region and edge overlays, drone selection, render styles and onion skin preview.
+- CSV instructions, PNG stills, and real-time WebM recording where MediaRecorder supports it.
+- All media is processed locally. No files are uploaded.
+- Browser memory is limited to 240 frames, 4 megapixels per image, and 32 megapixels in total. Video may be resized or trimmed to fit; its import status reports this. Unsupported codecs and full FFmpeg/MP4 export remain desktop-only.
+- Image-space spacing is not physical flight-safety validation.
+
+### Test the shared browser engine natively
+
+```bash
+g++ -std=c++17 -O2 tests/web_engine_test.cpp -o web_engine_test
+./web_engine_test
+```
