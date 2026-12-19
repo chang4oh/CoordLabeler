@@ -119,6 +119,10 @@ python -m http.server 8000 --directory web/dist
 
 Visit http://localhost:8000. Vercel builds the same frontend using `vercel.json`.
 
+### Built-in example
+
+Select **Try mascot demo** to load 12 procedurally generated animation frames of an original electric creature. Choose **Run full pipeline** to convert the example to drone coordinates, or **Play** to preview the movement. The example uses a limited, high-contrast color palette and does not require a file upload. Clear the current media before loading it.
+
 ### Browser edition features and limits
 
 - Image and browser-decodable video input, with video sampled at 12 frames/s; animated GIF uses ImageDecoder when supported.

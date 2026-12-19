@@ -14,6 +14,7 @@ function status(message){$('status').textContent=message;}
 function buttonState(){
   const busy=processing||loading||exporting;
   for(const id of ['files','folder','emptyOpen','clear']) $(id).disabled=busy;
+  for(const id of ['loadDemo','emptyDemo']) $(id).disabled=busy||frames.length>0;
   $('run').disabled=!engineReady||!frames.length||busy;
   $('perception').disabled=$('run').disabled;
   $('csv').disabled=!fullResult||busy;
@@ -66,6 +67,72 @@ function addFrame(image,w,h,name){
   frames.push({image:makeCanvas(image,w,h),width:w,height:h,name,drones:null,regions:null,edges:null,edgeCanvas:null});
   totalPixels+=w*h;
 }
+
+/* Original, procedurally drawn mascot. Exact repeated geometry and a limited
+ * palette produce a useful segmentation / temporal-tracking sample. */
+function mascotFrame(frameIndex,frameCount){
+  const c=document.createElement('canvas');c.width=400;c.height=320;
+  const g=c.getContext('2d');
+  const phase=2*Math.PI*frameIndex/frameCount;
+  const bob=5*Math.sin(phase),wave=.18*Math.sin(phase),blink=frameIndex===7;
+  const navy='#172849',gold='#f8c641',amber='#e99428',cream='#fff0b3',teal='#24b9ba',violet='#6959bd';
+  g.fillStyle='#ffffff';g.fillRect(0,0,c.width,c.height);
+  g.save();g.translate(200,160+bob);g.lineCap='round';g.lineJoin='round';
+  function shape(color,path,line=4){g.beginPath();path(g);g.fillStyle=color;g.fill();if(line){g.strokeStyle=navy;g.lineWidth=line;g.stroke();}}
+  function oval(x,y,rx,ry,fill,stroke=4){shape(fill,p=>p.ellipse(x,y,rx,ry,0,0,Math.PI*2),stroke);}
+  function stroke(color,width,path){g.beginPath();path(g);g.strokeStyle=color;g.lineWidth=width;g.stroke();}
+  // Curved, striped comet tail, distinctive round-tipped antennae.
+  g.save();g.translate(62,49);g.rotate(wave);
+  shape(amber,p=>{p.moveTo(-7,19);p.bezierCurveTo(45,42,95,13,91,-35);p.bezierCurveTo(68,-18,82,14,42,9);p.bezierCurveTo(27,6,15,-1,8,-9);p.closePath();});
+  oval(91,-36,18,16,teal);
+  g.restore();
+  // Body, feet and short arms.
+  oval(-24,91,23,14,amber);oval(24,91,23,14,amber);
+  oval(0,52,56,49,gold);
+  g.save();g.translate(-46,34);g.rotate(-wave);oval(-9,5,16,24,gold);g.restore();
+  g.save();g.translate(49,33);g.rotate(.3+wave);oval(8,3,15,24,gold);g.restore();
+  oval(0,59,32,28,cream,0);
+  // A teal-and-violet electrical emblem on the belly.
+  shape(teal,p=>{p.moveTo(3,37);p.lineTo(-17,63);p.lineTo(-1,63);p.lineTo(-5,82);p.lineTo(18,55);p.lineTo(4,55);p.closePath();},2);
+  // Round antenna stalks rather than pointed animal ears.
+  stroke(navy,11,p=>{p.moveTo(-35,-70);p.quadraticCurveTo(-51,-100,-55,-105);});
+  stroke(navy,11,p=>{p.moveTo(35,-70);p.quadraticCurveTo(51,-100,55,-105);});
+  oval(-55,-106,16,16,violet);oval(55,-106,16,16,teal);
+  oval(0,-32,66,52,gold);
+  // Small orange tuft, notched face patch, dark wide-set eyes.
+  shape(amber,p=>{p.moveTo(-21,-80);p.quadraticCurveTo(-7,-100,0,-91);p.quadraticCurveTo(18,-102,24,-79);p.closePath();},3);
+  oval(0,-19,43,32,cream,0);
+  if(blink){
+    stroke(navy,4,p=>{p.moveTo(-38,-28);p.quadraticCurveTo(-29,-21,-20,-28);p.moveTo(20,-28);p.quadraticCurveTo(29,-21,38,-28);});
+  }else{
+    oval(-30,-31,9,13,navy,0);oval(30,-31,9,13,navy,0);
+    oval(-27,-36,3,4,'#ffffff',0);oval(33,-36,3,4,'#ffffff',0);
+  }
+  oval(0,-13,5,4,navy,0);
+  stroke(navy,3,p=>{p.moveTo(-12,-2);p.quadraticCurveTo(0,11,12,-2);});
+  // Electric sparks drift around the mascot.
+  const spark=(x,y,size)=>{
+    shape(teal,p=>{p.moveTo(x,y-size);p.lineTo(x+size*.25,y-size*.25);p.lineTo(x+size,y);p.lineTo(x+size*.25,y+size*.25);p.lineTo(x,y+size);p.lineTo(x-size*.25,y+size*.25);p.lineTo(x-size,y);p.lineTo(x-size*.25,y-size*.25);p.closePath();},2);
+  };
+  spark(-101,-40+7*Math.cos(phase),13);spark(105,-73-7*Math.cos(phase),10);
+  g.restore();return c;
+}
+function loadMascotDemo(){
+  if(loading||processing||exporting||frames.length)return;
+  stop();
+  const frameCount=12;
+  loading=true;buttonState();
+  try{
+    for(let i=0;i<frameCount;i++){
+      const picture=mascotFrame(i,frameCount);
+      addFrame(picture,picture.width,picture.height,'Volt critter · '+String(i+1).padStart(2,'0'));
+    }
+    clearResults();current=0;fitPending=true;$('fps').value=12;
+    status('Original Volt critter demo loaded: 12 frames. Run the pipeline or choose Play.');
+  }catch(e){status(e.message);}
+  loading=false;updateFrames();updateFrame();buttonState();
+}
+
 function waitEvent(el,event,timeout=12000){
   return new Promise((resolve,reject)=>{
     const done=()=>{cleanup();resolve();}, fail=()=>{cleanup();reject(new Error('Unable to decode media in this browser.'));};
@@ -279,6 +346,7 @@ $('modes').addEventListener('click',e=>{const b=e.target.closest('[data-mode]');
 for(const id of ['files','emptyOpen','drop'])$(id).onclick=()=>$('fileInput').click();
 $('drop').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();$('fileInput').click();}};
 $('folder').onclick=()=>$('folderInput').click();
+$('loadDemo').onclick=loadMascotDemo;$('emptyDemo').onclick=loadMascotDemo;
 for(const id of ['fileInput','folderInput'])$(id).onchange=e=>{loadMedia(e.target.files);e.target.value='';};
 for(const zone of [$('drop'),$('viewport')]){
   zone.addEventListener('dragover',e=>{e.preventDefault();$('drop').classList.add('over');});

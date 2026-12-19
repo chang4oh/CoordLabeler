@@ -18,6 +18,7 @@
         <h2>Media</h2>
         <div id="drop" tabindex="0"><strong>Drop media here</strong><small>Images, GIF, video supported by browser</small></div>
         <div class="buttons"><button id="files">Open files</button><button id="folder">Open folder</button></div>
+        <button id="loadDemo" title="Load 12 original animated mascot frames (clear current media first)">Try mascot demo</button>
         <input id="fileInput" type="file" accept="image/*,video/*,.bmp,.tga" multiple hidden>
         <input id="folderInput" type="file" webkitdirectory multiple hidden>
         <div class="meta"><span id="frameCount">0 frames</span><button id="clear" class="quiet">Clear</button></div>
@@ -45,7 +46,7 @@
       <div class="canvas-header"><div><h2>Canvas</h2><span id="frameInfo">No frame loaded</span></div><div class="buttons"><button id="fit">Fit</button><button id="actual">100%</button></div></div>
       <div id="viewport">
         <canvas id="canvas" aria-label="Image and drone point preview"></canvas>
-        <div id="empty"><span class="empty-icon">✣</span><strong>Start with an image or video</strong><span>Drop files or open media to generate a drone formation.</span><button id="emptyOpen" class="primary">Open media</button></div>
+        <div id="empty"><span class="empty-icon">✣</span><strong>Start with an image or video</strong><span>Drop files or open media to generate a drone formation.</span><div class="buttons"><button id="emptyOpen" class="primary">Open media</button><button id="emptyDemo">Try mascot demo</button></div></div>
       </div>
       <div class="timeline">
         <div class="timeline-top"><button id="prev" title="Previous frame">‹</button><button id="play">▶ Play</button><button id="next" title="Next frame">›</button><input id="seek" type="range" min="0" max="0" value="0" aria-label="Timeline"><span id="position">0 / 0</span></div>
