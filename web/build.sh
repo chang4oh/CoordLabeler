@@ -14,6 +14,7 @@ fi
 mkdir -p dist
 em++ engine.cpp -std=c++17 -O2 --no-entry \
     -sMODULARIZE=1 -sEXPORT_NAME=createCoordEngine -sENVIRONMENT=worker \
+    -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAPF32"]' \
     -sALLOW_MEMORY_GROWTH=1 \
     -sEXPORTED_FUNCTIONS='["_malloc","_free","_cl_reset","_cl_add_frame","_cl_begin","_cl_step","_cl_drone_count","_cl_drones","_cl_region_count","_cl_regions","_cl_edges"]' \
     -o dist/engine.js
